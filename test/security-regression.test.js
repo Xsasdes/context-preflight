@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { runCli } from '../src/cli/main.js';
 import {
   scanDocuments,
+  redactText,
   buildReviewPayload,
   compileRulepack,
   loadRulepackFile,
@@ -1100,5 +1101,145 @@ test('Fix-7: symlinked parent dir rejected in CLI and Hook Read; symlinked confi
     fs.rmSync(repoDir, { recursive: true, force: true });
     fs.rmSync(outerDir, { recursive: true, force: true });
     fs.rmSync(binDir, { recursive: true, force: true });
+  }
+});
+
+function runRead(cwd, filePath, options = {}, eventCwd = cwd) {
+  const input = JSON.stringify({
+    hook_event_name: 'PreToolUse',
+    tool_name: 'Read',
+    cwd: eventCwd,
+    tool_input: { file_path: filePath, ...options }
+  });
+  return runBin(['--claude-hook'], { cwd, input });
+}
+
+function assertSkipped(result, reason) {
+  assert.equal(result.status, 0, result.stderr);
+  const { summary, skippedFiles, findings } = JSON.parse(result.stdout);
+  assert.equal(summary.incomplete, true);
+  assert.equal(summary.documentsScanned, 0);
+  assert.deepEqual(findings, []);
+  assert.deepEqual(skippedFiles.map((skip) => skip.reason), [reason]);
+}
+
+function assertIncompleteHook(result, reason) {
+  assert.equal(result.status, 0);
+  assert.equal(result.stdout, '');
+  assert.ok(result.stderr.includes('[context-preflight incomplete]'));
+  assert.ok(result.stderr.includes(reason));
+}
+
+test('Release: credential punctuation, adjacent URLs and long lines stay out of all four outputs', (t) => {
+  const cwd = makeTempDir();
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const scheme = ['https', '://'].join('');
+  const endpoint = ['HTTPS', 'PROXY'].join('_') + '=';
+  const markers = ['userPart', 'leftPart', 'rightPart'].map((s) => s + '493');
+  const [user, left, right] = markers;
+  const lines = ['(', ')', ',', ';', "(!,';@)", '%40', ');' + 'p'.repeat(200)].map((punct, i) => {
+    const prefix = i % 2 ? endpoint : scheme + 'docs.invalid/path,';
+    const auth = [user, ':', left, punct, right, '@'].join('');
+    return prefix + scheme + auth + 'host.invalid/v1,' + scheme + 'safe.invalid ' + 'z'.repeat(1300);
+  });
+  lines.push(scheme + 'first.invalid,' + scheme + ':' + left + '(,);' + right + '@ ' + 'z'.repeat(1300));
+  for (const [i, line] of lines.entries()) {
+    const sanitized = redactText(line);
+    for (const marker of markers) assert.ok(!sanitized.includes(marker));
+    fs.writeFileSync(path.join(cwd, i + '.txt'), line);
+  }
+  for (const args of [[], ['--json'], ['--review-preview'], ['--review-preview', '--json']]) {
+    const result = runBin(['.', ...args], { cwd });
+    assert.equal(result.status, 2, result.stderr);
+    for (const marker of markers) assert.ok(!(result.stdout + result.stderr).includes(marker));
+    if (!args.includes('--json')) continue;
+    const report = JSON.parse(result.stdout);
+    if (args.includes('--review-preview')) {
+      assert.equal(report.candidateCount, 0);
+      assert.equal(report.secretsExcluded, lines.length * 2);
+    } else {
+      assert.equal(report.summary.documentsScanned, lines.length);
+      assert.equal(report.findings.filter((f) => f.category === 'secret').length, lines.length);
+      assert.ok(report.findings.every((f) => f.containsSecretOnLine && f.snippet.startsWith('[REDACTED')));
+    }
+  }
+  const benign = scheme + 'host.invalid/path/@name?email=a@b.invalid';
+  const json = JSON.stringify({ site: scheme + 'host.invalid', email: 'a@b.invalid' });
+  assert.equal(runBin(['--stdin'], { cwd, input: benign + '\n' + json }).status, 0);
+});
+
+test('Release: ..cache is a normal segment, symlink ancestors and outside paths are skipped', (t) => {
+  const base = makeTempDir();
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const cwd = path.join(base, 'repo');
+  const real = path.join(cwd, '..cache');
+  fs.mkdirSync(real, { recursive: true });
+  const name = 'sample.txt';
+  for (const dir of [base, real]) fs.writeFileSync(path.join(dir, name), makeSyntheticKey());
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  fs.symlinkSync(base, path.join(real, 'linked'), linkType);
+  fs.symlinkSync(real, path.join(cwd, '..alias'), linkType);
+  const valid = path.join('..cache', name);
+  assert.equal(runBin([valid, '--json'], { cwd }).status, 2);
+  assert.equal(runRead(cwd, valid).status, 2);
+  for (const [target, reason] of [
+    [path.join('..cache', 'linked', name), 'symlink'],
+    [path.join(cwd, '..alias', name), 'symlink'],
+    [path.join('..', name), 'outside_root'],
+    [path.join(base, name), 'outside_root']
+  ]) {
+    assertSkipped(runBin([target, '--no-ignore', '--json'], { cwd }), reason);
+    assertIncompleteHook(runRead(cwd, target), reason);
+  }
+  assertIncompleteHook(runRead(cwd, name, {}, base), 'outside_root');
+  assertIncompleteHook(runRead(cwd, name, {}, path.join(cwd, '..alias')), 'symlink');
+});
+
+test('Release: UTF-8 and UTF-16 LE/BE BOM files, stdin and Read ranges detect line 2', (t) => {
+  const cwd = makeTempDir();
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const key = makeSyntheticKey();
+  const text = '\ufeff第一行 🌐\r\n' + key + '\r\n';
+  const le = Buffer.from(text, 'utf16le');
+  for (const bytes of [Buffer.from(text), le, Buffer.from(le).swap16()]) {
+    const name = 'sample.txt';
+    fs.writeFileSync(path.join(cwd, name), bytes);
+    for (const target of ['.', '--stdin']) {
+      const result = runBin([target, '--json'], { cwd, input: target === '.' ? '' : bytes });
+      assert.equal(result.status, 2, result.stderr);
+      assert.ok(!result.stdout.includes(key));
+      const report = JSON.parse(result.stdout);
+      assert.equal(report.summary.incomplete, false);
+      assert.ok(report.findings.some((f) => f.category === 'secret' && f.line === 2));
+    }
+    const first = runRead(cwd, name, { offset: 1, limit: 1 });
+    assert.equal(first.status, 0);
+    assert.equal(first.stderr, '');
+    const second = runRead(cwd, name, { offset: 2, limit: 1 });
+    assert.equal(second.status, 2);
+    assert.ok(!second.stderr.includes(key));
+  }
+});
+
+test('Release: UTF-32, malformed encodings and binary data report explicit skips', (t) => {
+  const cwd = makeTempDir();
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const name = 'private-file.txt';
+  for (const [data, reason] of [
+    [[0xff, 0xfe, 0, 0, 65, 0, 0, 0], 'unsupported_utf32'],
+    [[0, 0, 0xfe, 0xff, 0, 0, 0, 65], 'unsupported_utf32'],
+    [[0xff, 0xfe, 65], 'invalid_encoding'],
+    [[0xfe, 0xff, 0xd8, 0], 'invalid_encoding'],
+    [[0xef, 0xbb, 0xbf, 0xc0], 'invalid_encoding'],
+    [[0x41, 0, 0x42, 0], 'binary_or_unknown_encoding']
+  ]) {
+    const input = Buffer.from(data);
+    fs.writeFileSync(path.join(cwd, name), input);
+    assertSkipped(runBin([name, '--json'], { cwd }), reason);
+    assertSkipped(runBin(['--stdin', '--json'], { cwd, input }), reason);
+    const hook = runRead(cwd, name);
+    assertIncompleteHook(hook, reason);
+    assert.ok(!hook.stderr.includes(name));
+    assertIncompleteHook(runBin(['--claude-hook'], { cwd, input }), reason);
   }
 });

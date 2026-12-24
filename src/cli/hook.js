@@ -2,9 +2,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { toPosixPath } from '../core/ignore.js';
 import { DEFAULT_MAX_READ_BYTES, resolveBoundedLimit } from '../core/limits.js';
-import { assertSafeFilePath } from '../core/path-safety.js';
+import { assertSafeFilePath, isOutsideRoot } from '../core/path-safety.js';
 import { sanitizeDisplayText } from '../core/redact.js';
-import { createTextDocument, isBinaryBuffer } from './sources.js';
+import { createTextDocument, decodeTextBuffer } from './sources.js';
 
 const SUPPORTED_HOOK_EVENTS = new Set(['UserPromptSubmit', 'PreToolUse']);
 
@@ -19,20 +19,17 @@ function isPlainObject(val) {
   return val !== null && typeof val === 'object' && !Array.isArray(val);
 }
 
-function readHookTargetFile(filePath, baseDir, { offset, limit, maxReadBytes }) {
+function readHookTargetFile(filePath, baseDir, { rootDir, offset, limit, maxReadBytes }) {
   const absPath = path.isAbsolute(filePath) ? filePath : path.resolve(baseDir, filePath);
-  const rel = path.relative(baseDir, absPath);
-  const isOutsideRoot = rel.startsWith('..') || path.isAbsolute(rel);
-  const display = !isOutsideRoot && rel ? toPosixPath(rel) : path.basename(absPath);
+  const rel = path.relative(rootDir, absPath);
+  const display = !isOutsideRoot(rel) && rel ? toPosixPath(rel) : path.basename(absPath);
   const safeDisplay = sanitizeDisplayText(display, 160);
 
   let checked;
   try {
-    checked = assertSafeFilePath(baseDir, absPath, { requireInsideRoot: true });
+    // 事件 cwd 仅用于解析相对路径，不能改变调用方的可信根。
+    checked = assertSafeFilePath(rootDir, absPath);
   } catch (err) {
-    if (err && err.code === 'ENOENT') {
-      return { doc: null, warning: null, incompleteReason: null };
-    }
     if (err && err.code === 'SYMLINK') {
       return {
         doc: null,
@@ -56,15 +53,15 @@ function readHookTargetFile(filePath, baseDir, { offset, limit, maxReadBytes }) 
 
   const { lstat } = checked;
   if (!lstat.isFile()) {
-    return { doc: null, warning: null, incompleteReason: null };
+    return { doc: null, warning: null, incompleteReason: 'not_regular_file' };
   }
 
   if (lstat.size > maxReadBytes) {
     return {
       doc: {
         displayPath: display,
-        rawRelPath: isOutsideRoot ? null : display,
-        isOutsideRoot,
+        rawRelPath: display,
+        isOutsideRoot: false,
         sourceType: 'file',
         byteSize: lstat.size,
         oversized: true,
@@ -86,11 +83,12 @@ function readHookTargetFile(filePath, baseDir, { offset, limit, maxReadBytes }) 
     };
   }
 
-  if (isBinaryBuffer(buf)) {
-    return { doc: null, warning: null, incompleteReason: null };
+  const decoded = decodeTextBuffer(buf);
+  if (decoded.reason) {
+    return { doc: null, warning: null, incompleteReason: decoded.reason };
   }
 
-  const allLines = buf.toString('utf8').split(/\r?\n/);
+  const allLines = decoded.text.split(/\r?\n/);
   const hasValidOffset = Number.isInteger(offset) && offset >= 1;
   const hasValidLimit = Number.isInteger(limit) && limit >= 1;
 
@@ -111,8 +109,8 @@ function readHookTargetFile(filePath, baseDir, { offset, limit, maxReadBytes }) 
   return {
     doc: {
       displayPath: display,
-      rawRelPath: isOutsideRoot ? null : display,
-      isOutsideRoot,
+      rawRelPath: display,
+      isOutsideRoot: false,
       sourceType: 'file',
       byteSize: hasValidOffset || hasValidLimit
         ? entries.reduce((sum, e) => sum + Buffer.byteLength(e.text, 'utf8'), 0)
@@ -175,7 +173,7 @@ export function parseClaudeHookPayload(
   );
   const baseDir =
     typeof payload.cwd === 'string' && payload.cwd.trim()
-      ? path.resolve(payload.cwd)
+      ? path.resolve(fallbackCwd, payload.cwd)
       : path.resolve(fallbackCwd);
 
   const documents = [];
@@ -200,6 +198,7 @@ export function parseClaudeHookPayload(
   if (toolName === 'Read') {
     if (typeof toolInput.file_path === 'string' && toolInput.file_path.trim()) {
       const readRes = readHookTargetFile(toolInput.file_path, baseDir, {
+        rootDir: fallbackCwd,
         offset: toolInput.offset,
         limit: toolInput.limit,
         maxReadBytes

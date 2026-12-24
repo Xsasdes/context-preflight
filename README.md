@@ -17,7 +17,7 @@ Preview and generate `.claudeignore` / `.geminiignore` rules without modifying y
 ## 3 Categories It Checks Locally
 
 1. **Potential Credentials & Custom Proxy Configs**  
-   Flags common API key prefixes, private key headers, high-entropy credential assignments (including JSON fields), and unofficial API base URLs or proxy URLs with embedded credentials, with unified redaction across outputs.
+   Flags common API key prefixes, private key headers, high-entropy credential assignments (including JSON fields), and unofficial API base URLs or proxy URLs with embedded credentials. Reports replace snippets on detected secret lines with placeholders, including when HTTP(S) credentials contain punctuation or URLs appear side by side. Review previews exclude these lines.
 2. **Oversized Files & Noisy Raw Dumps**  
    Surfaces oversized text files, minified single-line payloads, repetitive heartbeat logs, raw `stream-json` / `.jsonl` agent transcripts, and SQL database dumps. *(14 common lockfiles such as `package-lock.json`, `pnpm-lock.yaml`, and `yarn.lock`, as well as symlinks, are skipped by default.)*
 3. **Community Heuristic Signals for Noisy or Sensitive Context (for Human Review)**  
@@ -100,7 +100,9 @@ Note: Unofficial local heuristic tool (not affiliated with Anthropic). Results m
 
 * **Deterministic built-in rules (`src/rules/`)**: Raw `stream-json` / SQL dumps, oversized or repetitive logs, known credential prefixes and high-entropy assignments, and unofficial endpoint or proxy overrides — broadly useful across AI coding workflows.
 * **Versioned community rulepack (`rulepacks/community-default.json`)**: Uses sliding-window multi-signal co-occurrence (`window-cluster`) instead of single-keyword matching. Each rule carries `lastObserved` and `status` (`active` / `needs-verification` / `deprecated`) so entries can be updated or retired over time. All community alerts should be evaluated in your own context.
-* **Transparent, bounded local execution**: Enforces hard caps on per-file read bytes, total scanned bytes, file count (including binary files), stdin size, and hook timeouts (zero or out-of-range config values are never treated as unlimited). When any file is skipped (symlinks, symlinked parent directories, permission errors, or size/budget limits), the report explicitly marks `incomplete` and lists `skippedFiles` rather than silently reporting a clean pass. Filenames containing suspected credentials or control characters are redacted in reports and automatically omitted from `.claudeignore` suggestions.
+* **Scan root** — Start the CLI or hook in the directory you want to inspect. File and directory targets, including explicit paths and hook `Read` requests, must stay inside that directory. The hook event's `cwd` resolves relative paths only. Symlinks below the root are skipped even with `--no-ignore`.
+* **Text encodings** — File scans, stdin and hook reads accept UTF-8 with or without a byte order mark (BOM), plus UTF-16 LE and BE with a BOM. UTF-32 BOMs, decoding failures and suspected binary data count as skipped input.
+* **Limits and coverage** — Byte and file limits count binary reads. Hook stdin also has a timeout. Check `summary.incomplete` and `skippedFiles` in the standard JSON report for skipped inputs such as unreadable, out-of-root or oversized files, even on exit `0`. Suspected credentials or control characters in filenames prevent automatic ignore suggestions.
 
 ### How It Complements Existing Tools
 

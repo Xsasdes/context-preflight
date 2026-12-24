@@ -10,7 +10,7 @@ import {
   DEFAULT_MAX_TOTAL_BYTES,
   resolveBoundedLimit
 } from '../core/limits.js';
-import { assertNoSymlinkAncestors } from '../core/path-safety.js';
+import { assertSafeFilePath, isOutsideRoot } from '../core/path-safety.js';
 import { sanitizeDisplayText } from '../core/redact.js';
 
 export {
@@ -24,12 +24,37 @@ export {
 
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
 
-export function isBinaryBuffer(buf) {
+function hasNullBytePrefix(buf) {
   const len = Math.min(buf.length, 8192);
   for (let i = 0; i < len; i++) {
     if (buf[i] === 0) return true;
   }
   return false;
+}
+
+// 使用原始字节计预算。先识别四字节 BOM，避免将 UTF-32 LE 误当作 UTF-16 LE。
+export function decodeTextBuffer(buf) {
+  let encoding = 'utf-8';
+  const bom = buf.length >= 4 ? buf.readUInt32BE(0) : null;
+  if (bom === 0xfffe0000 || bom === 0x0000feff) {
+    return { reason: 'unsupported_utf32' };
+  }
+  const prefix = buf.length >= 2 ? buf.readUInt16BE(0) : null;
+  const utf8Bom = prefix === 0xefbb && buf[2] === 0xbf;
+  if (prefix === 0xfffe) {
+    encoding = 'utf-16le';
+  } else if (prefix === 0xfeff) {
+    encoding = 'utf-16be';
+  } else if (!utf8Bom && hasNullBytePrefix(buf)) {
+    return { reason: 'binary_or_unknown_encoding' };
+  }
+
+  try {
+    // TextDecoder 移除匹配的 BOM，拒绝残缺码元和非法代理对。
+    return { text: new TextDecoder(encoding, { fatal: true }).decode(buf) };
+  } catch {
+    return { reason: 'invalid_encoding' };
+  }
 }
 
 export function createTextDocument(
@@ -113,10 +138,8 @@ export function walkFilesAndScan(targetPaths, options = {}, onDocument) {
     if (budgetExceeded) return;
 
     const relRaw = path.relative(rootDir, absPath);
-    const isOutsideRoot = relRaw.startsWith('..') || path.isAbsolute(relRaw);
-    const relPosix = toPosixPath(relRaw || path.basename(absPath));
-    const displayPath = !isOutsideRoot && relRaw ? relPosix : path.basename(absPath);
-    const isExplicit = explicitTargets.has(absPath);
+    const displayPath = toPosixPath(relRaw || path.basename(absPath));
+    const isExplicit = isTopLevel || explicitTargets.has(absPath);
 
     let lstat;
     try {
@@ -136,7 +159,7 @@ export function walkFilesAndScan(targetPaths, options = {}, onDocument) {
     }
 
     if (lstat.isDirectory()) {
-      if (!isExplicit && relRaw && !isOutsideRoot && matcher.isIgnored(relPosix, true)) {
+      if (!isExplicit && relRaw && matcher.isIgnored(displayPath, true)) {
         return;
       }
       const dirKey = `${lstat.dev}:${lstat.ino}`;
@@ -166,7 +189,7 @@ export function walkFilesAndScan(targetPaths, options = {}, onDocument) {
     if (visitedFiles.has(absPath)) return;
 
     // Evaluate ignore rules BEFORE marking as visited so argument order (e.g. `. lockfile` vs `lockfile .`) is invariant
-    if (!isExplicit && !isOutsideRoot && matcher.isIgnored(relPosix, false)) {
+    if (!isExplicit && matcher.isIgnored(displayPath, false)) {
       return;
     }
 
@@ -183,8 +206,8 @@ export function walkFilesAndScan(targetPaths, options = {}, onDocument) {
       recordSkip(displayPath, 'exceeds_max_read_bytes');
       const oversizedDoc = {
         displayPath,
-        rawRelPath: isOutsideRoot ? null : relPosix,
-        isOutsideRoot,
+        rawRelPath: displayPath,
+        isOutsideRoot: false,
         sourceType: 'file',
         byteSize: lstat.size,
         oversized: true,
@@ -212,55 +235,35 @@ export function walkFilesAndScan(targetPaths, options = {}, onDocument) {
     visitedFiles.add(absPath);
     filesScanned += 1;
     totalBytesRead += buf.length;
-    if (isBinaryBuffer(buf)) return;
-
-    const doc = createTextDocument(displayPath, buf.toString('utf8'), 'file', lstat.size, {
-      rawRelPath: isOutsideRoot ? null : relPosix,
-      isOutsideRoot
-    });
-    onDocument(doc);
+    const decoded = decodeTextBuffer(buf);
+    if (decoded.reason) {
+      recordSkip(displayPath, decoded.reason);
+      return;
+    }
+    onDocument(createTextDocument(displayPath, decoded.text, 'file', buf.length));
   }
 
   for (const t of resolvedTargets) {
     if (budgetExceeded) break;
     const abs = path.resolve(rootDir, t);
     const relRaw = path.relative(rootDir, abs);
-    const isOutsideRoot = relRaw.startsWith('..') || path.isAbsolute(relRaw);
-    const displayPath = !isOutsideRoot && relRaw ? toPosixPath(relRaw) : path.basename(abs);
-
-    // Check every ancestor component from rootDir to explicit target for symlinks & root escape
-    let ancestorCheck;
+    const displayPath = isOutsideRoot(relRaw) ? path.basename(abs) : toPosixPath(relRaw);
+    let checked;
     try {
-      ancestorCheck = assertNoSymlinkAncestors(rootDir, abs, { allowMissingLeaf: false });
+      checked = assertSafeFilePath(rootDir, abs);
     } catch (err) {
-      if (err && err.code === 'SYMLINK') {
-        recordSkip(displayPath, 'symlink');
-        continue;
-      }
-      if (err && err.code === 'ENOENT') {
+      if (err.code === 'ENOENT') {
         throw new Error(`Path not found: ${sanitizeDisplayText(displayPath, 200)}`);
       }
-      recordSkip(displayPath, err?.code || 'FS_ERROR');
+      const reason = err.code === 'SYMLINK' ? 'symlink'
+        : err.code === 'OUTSIDE_ROOT' ? 'outside_root' : err.code || 'FS_ERROR';
+      recordSkip(displayPath, reason);
       continue;
     }
 
-    if (ancestorCheck.lexicallyInsideRoot) {
-      try {
-        const realTarget = fs.realpathSync(abs);
-        if (
-          realTarget !== ancestorCheck.realRoot &&
-          !realTarget.startsWith(ancestorCheck.realRoot + path.sep)
-        ) {
-          recordSkip(displayPath, 'symlink');
-          continue;
-        }
-      } catch (err) {
-        recordSkip(displayPath, err?.code || 'FS_ERROR');
-        continue;
-      }
-    }
-
-    walk(abs, true);
+    // 通过真实根路径访问同一工作区时，统一回扫描根下的路径以便匹配忽略规则。
+    const target = path.resolve(rootDir, path.relative(checked.realRoot, checked.realTarget));
+    walk(target, true);
   }
 
   return {
@@ -461,7 +464,7 @@ export function readStdinRaw(
       stream.removeListener('data', onData);
       stream.removeListener('end', onEnd);
       stream.removeListener('error', onError);
-      stream.removeListener('close', onClose);
+      stream.removeListener('close', onEnd);
       if (typeof stream.pause === 'function') {
         try {
           stream.pause();
@@ -491,16 +494,7 @@ export function readStdinRaw(
 
     function onEnd() {
       finish({
-        text: Buffer.concat(chunks).toString('utf8'),
-        exceeded: false,
-        timedOut: false,
-        bytesRead
-      });
-    }
-
-    function onClose() {
-      finish({
-        text: Buffer.concat(chunks).toString('utf8'),
+        ...decodeTextBuffer(Buffer.concat(chunks)),
         exceeded: false,
         timedOut: false,
         bytesRead
@@ -517,7 +511,7 @@ export function readStdinRaw(
     if (effectiveTimeoutMs > 0) {
       timer = setTimeout(() => {
         finish({
-          text: Buffer.concat(chunks).toString('utf8'),
+          text: '',
           exceeded: false,
           timedOut: true,
           bytesRead
@@ -527,7 +521,7 @@ export function readStdinRaw(
 
     stream.on('data', onData);
     stream.on('end', onEnd);
-    stream.on('close', onClose);
+    stream.on('close', onEnd);
     stream.on('error', onError);
     if (typeof stream.resume === 'function') {
       stream.resume();
@@ -543,7 +537,10 @@ export async function readStdinDocument(stream = process.stdin, opts = {}) {
   if (res.timedOut) {
     throw new Error('Timed out while reading from standard input.');
   }
-  return [createTextDocument('<stdin>', res.text, 'text', res.bytesRead)];
+  if (res.reason) {
+    return { documents: [], skippedFiles: [{ file: '<stdin>', reason: res.reason }] };
+  }
+  return { documents: [createTextDocument('<stdin>', res.text, 'text', res.bytesRead)], skippedFiles: [] };
 }
 
 export function readClipboardDocument() {

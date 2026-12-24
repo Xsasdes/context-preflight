@@ -1,4 +1,4 @@
-import { findUrlCredentialMatches, redactLine } from '../core/redact.js';
+import { findUrlCredentialMatches, redactValue } from '../core/redact.js';
 
 const ENDPOINT_ASSIGN_RE =
   /\b(ANTHROPIC_BASE_URL|OPENAI_BASE_URL|CLAUDE_API_BASE|HTTPS_PROXY|HTTP_PROXY|ALL_PROXY)\s*[:=]\s*['"]?(https?:\/\/[^\s'"#<>`]+)['"]?/gi;
@@ -25,14 +25,23 @@ export default {
   check(doc) {
     const findings = [];
     for (const entry of doc.entries) {
-      const coveredCredRanges = [];
+      const credentials = findUrlCredentialMatches(entry.text);
+      let nextCredential = 0;
+      let standalone = false;
 
       ENDPOINT_ASSIGN_RE.lastIndex = 0;
       let match;
       while ((match = ENDPOINT_ASSIGN_RE.exec(entry.text)) !== null) {
         const envKey = match[1];
         const rawUrl = match[2];
-        const urlCreds = findUrlCredentialMatches(rawUrl);
+        const end = match.index + match[0].length;
+        // 两组匹配均按原文顺序产生，每个凭据只处理一次。
+        let hasCredentials = false;
+        while (nextCredential < credentials.length && credentials[nextCredential].start < end) {
+          if (credentials[nextCredential].start < match.index) standalone = true;
+          else hasCredentials = true;
+          nextCredential++;
+        }
 
         let parsed = null;
         try {
@@ -41,12 +50,12 @@ export default {
           // URL may still contain credentials detected by findUrlCredentialMatches
         }
 
-        const hasEmbeddedCreds = urlCreds.length > 0 || Boolean(parsed && (parsed.username || parsed.password));
+        // 解析器识别出认证信息但无法可靠定位时，也绝不输出原始行。
+        const hasEmbeddedCreds = hasCredentials || Boolean(parsed && (parsed.username || parsed.password));
         const isProxyVar = envKey.toUpperCase().includes('PROXY');
         const isAllowedHost = parsed ? ALLOWED_HOSTS.has(parsed.hostname.toLowerCase()) : false;
 
         if (hasEmbeddedCreds) {
-          coveredCredRanges.push({ start: match.index, end: match.index + match[0].length });
           findings.push({
             ruleId: 'env/unofficial-endpoint-or-proxy',
             category: 'secret',
@@ -59,7 +68,7 @@ export default {
             remediation: 'Remove inline proxy credentials and ignore local environment files via .claudeignore.',
             suggestIgnore: true,
             line: entry.line,
-            snippet: redactLine(entry.text)
+            snippet: hasCredentials ? redactValue(null, 'url-credentials') : '[REDACTED]'
           });
         } else if (parsed && !isProxyVar && !isAllowedHost) {
           findings.push({
@@ -82,12 +91,7 @@ export default {
       }
 
       // Also catch standalone URLs with inline credentials (e.g. empty username, username-only, or user:pass)
-      const standaloneCreds = findUrlCredentialMatches(entry.text);
-      for (const cred of standaloneCreds) {
-        const alreadyCovered = coveredCredRanges.some(
-          (r) => cred.start >= r.start && cred.end <= r.end
-        );
-        if (alreadyCovered) continue;
+      if (standalone || nextCredential < credentials.length) {
         findings.push({
           ruleId: 'env/unofficial-endpoint-or-proxy',
           category: 'secret',
@@ -100,9 +104,8 @@ export default {
           remediation: 'Remove inline URL credentials and isolate local configuration files via .claudeignore.',
           suggestIgnore: true,
           line: entry.line,
-          snippet: redactLine(entry.text, [cred])
+          snippet: redactValue(null, 'url-credentials')
         });
-        break;
       }
     }
     return findings;

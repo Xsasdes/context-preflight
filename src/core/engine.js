@@ -276,12 +276,17 @@ export function createScanSession(options = {}) {
 
     for (const f of docFindings) {
       const onSecretLine = secretLines.has(f.line);
-      const snippet =
-        onSecretLine && f.category !== 'secret'
-          ? '[REDACTED: line contains potential credential]'
-          : f.snippet
-            ? sanitizeDisplayText(f.snippet, 200)
-            : f.snippet;
+      // 仅允许固定占位符，规则返回的片段不能让凭据原文重新进入报告。
+      let snippet = f.snippet;
+      if (onSecretLine) {
+        if (f.category !== 'secret') {
+          snippet = '[REDACTED: line contains potential credential]';
+        } else if (snippet !== '[REDACTED_CREDENTIALS]' && snippet !== '[REDACTED_PRIVATE_KEY]') {
+          snippet = '[REDACTED]';
+        }
+      } else if (snippet) {
+        snippet = sanitizeDisplayText(snippet, 200);
+      }
 
       const sanitizedFinding = {
         ...f,

@@ -211,6 +211,11 @@ export async function runCli(argv, io = {}) {
         return 0;
       }
 
+      if (stdinRes.reason) {
+        err.write(`[context-preflight incomplete] Could not decode hook stdin (reason: ${stdinRes.reason}).\n`);
+        return 0;
+      }
+
       const hookParsed = parseClaudeHookPayload(stdinRes.text, cwd, {
         maxReadBytes: DEFAULT_MAX_READ_BYTES
       });
@@ -309,10 +314,11 @@ export async function runCli(argv, io = {}) {
 
     let report;
     if (useStdin) {
-      const documents = await readStdinDocument(io.stdin ?? process.stdin, {
+      const { documents, skippedFiles } = await readStdinDocument(io.stdin ?? process.stdin, {
         maxBytes: maxStdinBytes
       });
       report = scanDocuments(documents, {
+        skippedFiles,
         config: configData,
         extraPacks: opts.pack ?? [],
         includeDeprecated: opts['include-deprecated'],

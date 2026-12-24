@@ -7,6 +7,11 @@ function makePathError(message, code) {
   return err;
 }
 
+// path.relative 跨 Windows 卷时返回绝对路径。只有完整的 .. 段才表示上级目录。
+export function isOutsideRoot(relativePath) {
+  return relativePath === '..' || relativePath.startsWith('..' + path.sep) || path.isAbsolute(relativePath);
+}
+
 /**
  * Walk every path component from baseDir down to targetPath and reject any symlink.
  * Handles macOS /var -> /private/var and /tmp -> /private/tmp aliases via realRoot fallback.
@@ -20,14 +25,33 @@ export function assertNoSymlinkAncestors(rootDir, targetPath, { allowMissingLeaf
   let rel = null;
 
   const relFromResolved = path.relative(resolvedRoot, resolvedTarget);
-  if (relFromResolved === '' || (!relFromResolved.startsWith('..') && !path.isAbsolute(relFromResolved))) {
+  if (!isOutsideRoot(relFromResolved)) {
     walkBase = resolvedRoot;
     rel = relFromResolved;
   } else {
     const relFromReal = path.relative(realRoot, resolvedTarget);
-    if (relFromReal === '' || (!relFromReal.startsWith('..') && !path.isAbsolute(relFromReal))) {
+    if (!isOutsideRoot(relFromReal)) {
       walkBase = realRoot;
       rel = relFromReal;
+    } else {
+      // Handle OS-level symlinked prefixes above rootDir (e.g. macOS /var -> /private/var or /tmp -> /private/tmp)
+      // when rootDir is already canonicalized (e.g. process.cwd()) while targetPath uses the non-canonical alias.
+      let probe = resolvedTarget;
+      while (true) {
+        try {
+          const st = fs.lstatSync(probe);
+          if (!st.isSymbolicLink() && fs.realpathSync(probe) === realRoot) {
+            walkBase = realRoot;
+            rel = path.relative(probe, resolvedTarget);
+            break;
+          }
+        } catch {
+          // Non-existent leaf or intermediate component; continue walking upward to locate rootDir
+        }
+        const parent = path.dirname(probe);
+        if (parent === probe) break;
+        probe = parent;
+      }
     }
   }
 
@@ -111,11 +135,7 @@ export function assertSafeFilePath(rootDir, targetPath, { requireInsideRoot = tr
   }
 
   const realTarget = fs.realpathSync(resolvedTarget);
-  if (
-    requireInsideRoot &&
-    realTarget !== realRoot &&
-    !realTarget.startsWith(realRoot + path.sep)
-  ) {
+  if (requireInsideRoot && isOutsideRoot(path.relative(realRoot, realTarget))) {
     throw makePathError('Refusing to access path resolving outside repository root.', 'OUTSIDE_ROOT');
   }
 

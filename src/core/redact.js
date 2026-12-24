@@ -22,8 +22,9 @@ export const KNOWN_SECRET_PATTERNS = [
   }
 ];
 
-const URL_CANDIDATE_RE = /(https?:\/\/)((?:(?!https?:\/\/)[^\s'"`<>()[\]{},;])+)/gi;
-const URL_CRED_FALLBACK_RE = /(https?:\/\/)([^@\s'"`,;()[\]{}<>/?#]+)@/gi;
+// 逗号、括号、分号等都可以属于认证信息。遇到下一个协议头再分段，
+// 不能用这些标点截断密码，也不能让上一个 URL 吞掉相邻的协议头。
+const URL_AUTHORITY_RE = /https?:\/\/[\\/]*((?:(?!https?:\/\/)[^\s/?#])+)/gi;
 
 const HIGH_ENTROPY_ASSIGNMENT_RE =
   /(?:['"]([A-Za-z0-9_.-]{0,40}(?:api[_-]?key|secret|token|password|passwd|auth[_-]?key|access[_-]?key)[A-Za-z0-9_.-]{0,40})['"]|\b([A-Za-z0-9_.-]{0,40}(?:api[_-]?key|secret|token|password|passwd|auth[_-]?key|access[_-]?key)[A-Za-z0-9_.-]{0,40}))\s*[:=]\s*['"]?([A-Za-z0-9+/=_-]{24,128})['"]?/gi;
@@ -97,79 +98,25 @@ export function findUrlCredentialMatches(text) {
   if (!input || !input.includes('://')) return [];
 
   const matches = [];
-  const seenRanges = new Set();
+  for (const match of input.matchAll(URL_AUTHORITY_RE)) {
+    // 紧凑 JSON 的后一个字符串可能是邮箱，不属于前一个 URL。
+    const authority = input[match.index - 1] === '"'
+      ? match[1].split(/(?<!\\)","/, 1)[0]
+      : match[1];
+    const at = authority.lastIndexOf('@');
+    if (at <= 0) continue;
 
-  URL_CANDIDATE_RE.lastIndex = 0;
-  let match;
-  while ((match = URL_CANDIDATE_RE.exec(input)) !== null) {
-    const fullCandidate = match[0];
-    const scheme = match[1];
-    const rest = match[2];
-    const schemeEnd = match.index + scheme.length;
-
-    // Authority ends at the first /, ?, or #
-    const authEndOffset = rest.search(/[/?#]/);
-    const rawAuthority = authEndOffset === -1 ? rest : rest.slice(0, authEndOffset);
-    const cleanAuthority = rawAuthority.replace(/[),.;\]}]+$/, '');
-    const atIdx = cleanAuthority.lastIndexOf('@');
-    if (atIdx <= 0) continue;
-
-    const userinfo = cleanAuthority.slice(0, atIdx);
-    const hostPart = cleanAuthority.slice(atIdx + 1);
-    if (!userinfo || !hostPart) continue;
-
-    // Validate with URL parser first; fall back to authority structure if URL has trailing punctuation or non-standard port
-    const cleanUrl = fullCandidate.replace(/[),.;\]}]+$/, '');
-    let confirmed = false;
-    try {
-      const parsed = new URL(cleanUrl);
-      if (parsed.username || parsed.password) {
-        confirmed = true;
-      }
-    } catch {
-      // Fallback: non-empty userinfo before '@' and plausible host after '@'
-      if (/^[A-Za-z0-9._:[\]-]+$/.test(hostPart)) {
-        confirmed = true;
-      }
-    }
-
-    if (confirmed) {
-      const start = schemeEnd;
-      const end = schemeEnd + atIdx;
-      const key = `${start}:${end}`;
-      if (!seenRanges.has(key)) {
-        seenRanges.add(key);
-        matches.push({
-          start,
-          end,
-          raw: userinfo,
-          kind: 'url-credentials',
-          url: cleanUrl
-        });
-      }
-    }
+    // 使用原文偏移，避免 URL 解析器对标点做百分号编码后导致替换错位。
+    // 即使主机缺失或不合法，也把 @ 之前的内容当作凭据。
+    const start = match.index + match[0].length - match[1].length;
+    matches.push({
+      start,
+      end: start + at,
+      raw: authority.slice(0, at),
+      kind: 'url-credentials',
+      url: match[0]
+    });
   }
-
-  // Defense-in-depth fallback for malformed or truncated URL credentials
-  URL_CRED_FALLBACK_RE.lastIndex = 0;
-  while ((match = URL_CRED_FALLBACK_RE.exec(input)) !== null) {
-    const scheme = match[1];
-    const userinfo = match[2];
-    const start = match.index + scheme.length;
-    const end = start + userinfo.length;
-    const key = `${start}:${end}`;
-    if (!seenRanges.has(key)) {
-      seenRanges.add(key);
-      matches.push({
-        start,
-        end,
-        raw: userinfo,
-        kind: 'url-credentials',
-        url: match[0]
-      });
-    }
-  }
-
   return matches;
 }
 
@@ -271,11 +218,15 @@ export function redactText(text, extraSpans = []) {
   const combined = [...findSensitiveSpans(out), ...extraSpans];
   if (combined.length > 0) {
     const merged = mergeSpans(combined, out.length);
-    for (let i = merged.length - 1; i >= 0; i--) {
-      const span = merged[i];
+    const parts = [];
+    let cursor = 0;
+    for (const span of merged) {
       const original = span.raw ?? out.slice(span.start, span.end);
-      out = out.slice(0, span.start) + redactValue(original, span.kind) + out.slice(span.end);
+      parts.push(out.slice(cursor, span.start), redactValue(original, span.kind));
+      cursor = span.end;
     }
+    parts.push(out.slice(cursor));
+    out = parts.join('');
   }
 
   return stripControlChars(out);
