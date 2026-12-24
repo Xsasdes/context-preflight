@@ -447,9 +447,6 @@ export function readStdinRaw(
           bytesRead
         });
       }, timeoutMs);
-      if (typeof timer.unref === 'function') {
-        timer.unref();
-      }
     }
 
     stream.on('data', onData);
