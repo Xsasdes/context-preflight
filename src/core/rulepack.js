@@ -11,6 +11,17 @@ export const MAX_TERMS_PER_GROUP = 100;
 export const MAX_TERM_LENGTH = 128;
 export const MAX_WINDOW_LINES = 500;
 export const MAX_REGEX_LENGTH = 200;
+export const RULE_ID_RE = /^[a-z0-9][a-z0-9._/-]{1,79}$/i;
+
+export function isValidRuleId(id) {
+  return (
+    typeof id === 'string' &&
+    id.length >= 2 &&
+    id.length <= 80 &&
+    RULE_ID_RE.test(id) &&
+    !id.includes('..')
+  );
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DEFAULT_RULEPACK_PATH = path.resolve(
@@ -175,6 +186,17 @@ export function loadRulepackFile(filePath) {
     );
   }
 
+  for (const rule of parsed.rules) {
+    if (!rule || typeof rule !== 'object' || Array.isArray(rule)) {
+      throw new Error(`Rulepack "${parsed.packId}" contains a non-object rule entry.`);
+    }
+    if (!isValidRuleId(rule.id)) {
+      throw new Error(
+        `Rulepack "${parsed.packId}" contains an invalid rule id (must be 2-80 chars matching /^[a-z0-9][a-z0-9._/-]{1,79}$/i without "..").`
+      );
+    }
+  }
+
   return parsed;
 }
 
@@ -200,7 +222,15 @@ export function compileRulepack(
   const compiledRules = [];
 
   for (const rule of pack.rules) {
-    if (!rule || typeof rule !== 'object' || !rule.id || !rule.matcher) continue;
+    if (!rule || typeof rule !== 'object' || Array.isArray(rule)) {
+      throw new Error('Rulepack contains a non-object rule entry.');
+    }
+    if (!isValidRuleId(rule.id)) {
+      throw new Error(
+        'Rulepack contains an invalid rule id (must be 2-80 chars matching /^[a-z0-9][a-z0-9._/-]{1,79}$/i without "..").'
+      );
+    }
+    if (!rule.matcher) continue;
     if (rule.status === 'deprecated' && !includeDeprecated) continue;
 
     if (trustedSource === 'repo') {

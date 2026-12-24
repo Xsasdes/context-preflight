@@ -1,13 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { toPosixPath } from '../core/ignore.js';
+import { DEFAULT_MAX_READ_BYTES, resolveBoundedLimit } from '../core/limits.js';
+import { assertSafeFilePath } from '../core/path-safety.js';
 import { sanitizeDisplayText } from '../core/redact.js';
-import {
-  DEFAULT_MAX_READ_BYTES,
-  createTextDocument,
-  isBinaryBuffer,
-  resolveBoundedLimit
-} from './sources.js';
+import { createTextDocument, isBinaryBuffer } from './sources.js';
 
 const SUPPORTED_HOOK_EVENTS = new Set(['UserPromptSubmit', 'PreToolUse']);
 
@@ -29,27 +26,37 @@ function readHookTargetFile(filePath, baseDir, { offset, limit, maxReadBytes }) 
   const display = !isOutsideRoot && rel ? toPosixPath(rel) : path.basename(absPath);
   const safeDisplay = sanitizeDisplayText(display, 160);
 
-  let lstat;
+  let checked;
   try {
-    lstat = fs.lstatSync(absPath);
+    checked = assertSafeFilePath(baseDir, absPath, { requireInsideRoot: true });
   } catch (err) {
     if (err && err.code === 'ENOENT') {
-      return { doc: null, warning: null };
+      return { doc: null, warning: null, incompleteReason: null };
+    }
+    if (err && err.code === 'SYMLINK') {
+      return {
+        doc: null,
+        warning: `Skipped symlinked file or ancestor for ${safeDisplay} in Read hook.`,
+        incompleteReason: 'symlink'
+      };
+    }
+    if (err && err.code === 'OUTSIDE_ROOT') {
+      return {
+        doc: null,
+        warning: `Skipped file outside workspace root (${safeDisplay}) in Read hook.`,
+        incompleteReason: 'outside_root'
+      };
     }
     return {
       doc: null,
-      warning: `Unable to stat hooked file ${safeDisplay} (${err?.code || 'FS_ERROR'}).`
+      warning: `Unable to stat hooked file ${safeDisplay} (${err?.code || 'FS_ERROR'}).`,
+      incompleteReason: err?.code || 'FS_ERROR'
     };
   }
 
-  if (lstat.isSymbolicLink()) {
-    return {
-      doc: null,
-      warning: `Skipped symlinked file ${safeDisplay} in Read hook.`
-    };
-  }
+  const { lstat } = checked;
   if (!lstat.isFile()) {
-    return { doc: null, warning: null };
+    return { doc: null, warning: null, incompleteReason: null };
   }
 
   if (lstat.size > maxReadBytes) {
@@ -63,22 +70,24 @@ function readHookTargetFile(filePath, baseDir, { offset, limit, maxReadBytes }) 
         oversized: true,
         entries: []
       },
-      warning: null
+      warning: null,
+      incompleteReason: 'exceeds_max_read_bytes'
     };
   }
 
   let buf;
   try {
-    buf = fs.readFileSync(absPath);
+    buf = fs.readFileSync(checked.realTarget);
   } catch (err) {
     return {
       doc: null,
-      warning: `Unable to read hooked file ${safeDisplay} (${err?.code || 'FS_ERROR'}).`
+      warning: `Unable to read hooked file ${safeDisplay} (${err?.code || 'FS_ERROR'}).`,
+      incompleteReason: err?.code || 'FS_ERROR'
     };
   }
 
   if (isBinaryBuffer(buf)) {
-    return { doc: null, warning: null };
+    return { doc: null, warning: null, incompleteReason: null };
   }
 
   const allLines = buf.toString('utf8').split(/\r?\n/);
@@ -110,7 +119,8 @@ function readHookTargetFile(filePath, baseDir, { offset, limit, maxReadBytes }) 
         : lstat.size,
       entries
     },
-    warning: null
+    warning: null,
+    incompleteReason: null
   };
 }
 
@@ -125,7 +135,7 @@ export function parseClaudeHookPayload(
 ) {
   const trimmed = String(rawStdin ?? '').trim();
   if (!trimmed) {
-    return { documents: [], warning: null };
+    return { documents: [], warning: null, incompleteReasons: [] };
   }
 
   let payload;
@@ -134,14 +144,16 @@ export function parseClaudeHookPayload(
   } catch {
     return {
       documents: [],
-      warning: 'Invalid Claude Code hook JSON on stdin; failing open.'
+      warning: 'Invalid Claude Code hook JSON on stdin; failing open.',
+      incompleteReasons: ['invalid_hook_json']
     };
   }
 
   if (!isPlainObject(payload)) {
     return {
       documents: [],
-      warning: 'Invalid Claude Code hook payload format; failing open.'
+      warning: 'Invalid Claude Code hook payload format; failing open.',
+      incompleteReasons: ['invalid_hook_payload']
     };
   }
 
@@ -149,11 +161,18 @@ export function parseClaudeHookPayload(
   if (typeof eventName !== 'string' || !SUPPORTED_HOOK_EVENTS.has(eventName)) {
     return {
       documents: [],
-      warning: 'Unsupported or missing Claude Code hook_event_name; failing open.'
+      warning: 'Unsupported or missing Claude Code hook_event_name; failing open.',
+      incompleteReasons: ['unsupported_hook_event']
     };
   }
 
-  const maxReadBytes = resolveBoundedLimit(options.maxReadBytes, DEFAULT_MAX_READ_BYTES);
+  const maxReadBytes = resolveBoundedLimit(
+    options.maxReadBytes,
+    DEFAULT_MAX_READ_BYTES,
+    DEFAULT_MAX_READ_BYTES,
+    1,
+    { fieldName: 'maxReadBytes', onInvalid: 'fallback' }
+  );
   const baseDir =
     typeof payload.cwd === 'string' && payload.cwd.trim()
       ? path.resolve(payload.cwd)
@@ -161,18 +180,19 @@ export function parseClaudeHookPayload(
 
   const documents = [];
   const warnings = [];
+  const incompleteReasons = [];
 
   if (eventName === 'UserPromptSubmit') {
     if (typeof payload.prompt === 'string' && payload.prompt.trim().length > 0) {
       documents.push(createTextDocument('<claude-hook:UserPromptSubmit>', payload.prompt, 'text'));
     }
-    return { documents, warning: null };
+    return { documents, warning: null, incompleteReasons };
   }
 
   // PreToolUse
   const toolInput = payload.tool_input;
   if (!isPlainObject(toolInput)) {
-    return { documents: [], warning: null };
+    return { documents: [], warning: null, incompleteReasons };
   }
 
   const toolName = typeof payload.tool_name === 'string' ? payload.tool_name : '';
@@ -185,6 +205,7 @@ export function parseClaudeHookPayload(
         maxReadBytes
       });
       if (readRes.warning) warnings.push(readRes.warning);
+      if (readRes.incompleteReason) incompleteReasons.push(readRes.incompleteReason);
       if (readRes.doc) documents.push(readRes.doc);
     }
   } else if (toolName === 'Write') {
@@ -230,7 +251,8 @@ export function parseClaudeHookPayload(
 
   return {
     documents,
-    warning: warnings.length > 0 ? warnings.join(' ') : null
+    warning: warnings.length > 0 ? warnings.join(' ') : null,
+    incompleteReasons: [...new Set(incompleteReasons)]
   };
 }
 

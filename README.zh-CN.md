@@ -58,7 +58,7 @@ context-preflight --clipboard
 # 2）让本地 AI 代理读整个项目前：扫描当前目录（在 CI/脚本中建议始终显式传入 "."）
 context-preflight .
 
-# 3）预览并更新 .claudeignore（先展示精确受管注释块，输入 y 确认后才原子写入；拒绝修改符号链接目标）
+# 3）预览并更新 .claudeignore（先展示精确受管注释块，写入前校验文件指纹并原子替换，自动省略含敏感信息的文件名，并拒绝符号链接目标）
 context-preflight . --apply-ignore
 ```
 
@@ -100,7 +100,7 @@ Note: Unofficial local heuristic tool (not affiliated with Anthropic). Results m
 
 * **内置确定性规则（`src/rules/`）**：原始 `stream-json` / SQL 转储、超大或高重复日志、常见密钥前缀与高熵赋值、非官方端点或含凭据代理——适用于绝大多数 AI 编程工作流。
 * **可版本化社区规则包（`rulepacks/community-default.json`）**：采用“滑动窗口多信号组共现”替代单词查找；每条规则标注 `lastObserved` 与 `status`（`active` / `needs-verification` / `deprecated`），供社区随实践演进更新或淘汰。所有社区提示均需结合你的实际业务人工判断。
-* **透明与有边界的本地执行**：对单文件读取字节数、总扫描字节数、文件数、stdin 大小和 Hook 超时均设置硬上限；发生部分跳过（软链接、无权限或超限文件）时，报告会显式标记 `incomplete` 与 `skippedFiles`，不会静默伪装成完整通过。
+* **透明与有边界的本地执行**：对单文件读取字节数、总扫描字节数、文件数（含二进制文件）、stdin 大小和 Hook 超时均设置硬上限（绝不把配置中的 `0` 或越界值当作无限制）；发生部分跳过（软链接、父目录软链接、无权限或超限文件）时，报告会显式标记 `incomplete` 与 `skippedFiles`，不会静默伪装成完整通过。文件名本身含疑似凭据或控制字符时，报告会脱敏且**不会**被自动写入 `.claudeignore` 建议。
 
 ### 与现有工具的分工互补
 
@@ -151,8 +151,8 @@ context-preflight . --no-ignore
 <summary><strong>点击展开：Claude Code Hook 集成（Experimental）与退出码规范</strong></summary>
 
 > **状态说明（Experimental）：** `--claude-hook` 已按 Claude Code Hook JSON 协议和本地自动化测试实现（支持按 `Read` / `Write` / `Edit` / `Bash` 分流，避免阻止删除旧密钥），但**尚未在真实 Claude Code 客户端完成广泛真机验证**。
-> - 该模式默认开启 `--fail-open` 并带读取/超时上限，在解析或运行异常时尽量降级返回 `0`。
-> - Hook 模式下仓库配置和行内注释不能关闭内置凭据规则；且当 `Read` 工具显式请求某个文件时，Hook 会直接检查请求的实际行范围（即使该文件已写在 `.claudeignore` 中）。
+> - 该模式默认开启 `--fail-open` 并带读取/超时硬上限，在解析或运行异常时尽量降级返回 `0`；若遇到超大文件、软链接、仓外路径或无效仓库配置导致未完整检查，会在 `stderr` 显式输出 `[context-preflight incomplete]` 提示，绝不静默放行。
+> - Hook 模式下仓库 `.context-preflight.json` 与行内注释不能关闭内置凭据规则，也不能覆盖 Hook 的读取/超时预算，且仓库配置或自定义规则包损坏时仅告警降级并继续执行内置规则；当 `Read` 工具显式请求工作区内常规文件（不含父目录软链接）时，Hook 会直接检查请求的实际行范围（即使该文件已写在 `.claudeignore` 中）。
 
 全局安装后，可在项目的 `.claude/settings.json` 中挂载：
 

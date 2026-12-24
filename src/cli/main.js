@@ -5,11 +5,17 @@ import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { createScanSession, loadProjectConfig, scanDocuments } from '../core/engine.js';
 import { buildIgnoreUpdatePreview, writeIgnoreUpdate } from '../core/ignore.js';
+import {
+  DEFAULT_HOOK_TIMEOUT_MS,
+  DEFAULT_MAX_FILES,
+  DEFAULT_MAX_READ_BYTES,
+  DEFAULT_MAX_STDIN_BYTES,
+  DEFAULT_MAX_TOTAL_BYTES,
+  resolveBoundedLimit
+} from '../core/limits.js';
 import { sanitizeDisplayText } from '../core/redact.js';
 import { buildReviewPayload } from '../core/reviewer.js';
 import {
-  DEFAULT_HOOK_TIMEOUT_MS,
-  DEFAULT_MAX_STDIN_BYTES,
   collectGitDiffDocuments,
   readClipboardDocument,
   readStdinDocument,
@@ -167,14 +173,33 @@ export async function runCli(argv, io = {}) {
   }
 
   try {
-    const loadedCfg = loadProjectConfig(cwd, opts.config);
-    const configData = loadedCfg.config;
-
     if (opts['claude-hook']) {
-      const hookTimeoutMs = io.hookTimeoutMs ?? configData.hookTimeoutMs ?? DEFAULT_HOOK_TIMEOUT_MS;
+      const incompleteReasons = [];
+      let configData = {};
+      try {
+        const loadedCfg = loadProjectConfig(cwd, opts.config);
+        configData = loadedCfg.config ?? {};
+      } catch {
+        // Never abort built-in hook checks due to corrupt, symlinked, or invalid repo config
+        configData = {};
+        incompleteReasons.push('invalid_repo_config');
+        err.write(
+          '[context-preflight incomplete] Repository configuration was skipped (reason: invalid_repo_config); continuing with built-in rules.\n'
+        );
+      }
+
+      // In --claude-hook mode, completely ignore repo config overrides for resource budgets and timeouts
+      const hookTimeoutMs = resolveBoundedLimit(
+        io.hookTimeoutMs,
+        DEFAULT_HOOK_TIMEOUT_MS,
+        DEFAULT_HOOK_TIMEOUT_MS,
+        1,
+        { fieldName: 'hookTimeoutMs', onInvalid: 'fallback' }
+      );
       const stdinRes = await readStdinRaw(io.stdin ?? process.stdin, {
-        maxBytes: configData.maxStdinBytes ?? DEFAULT_MAX_STDIN_BYTES,
-        timeoutMs: hookTimeoutMs
+        maxBytes: DEFAULT_MAX_STDIN_BYTES,
+        timeoutMs: hookTimeoutMs,
+        enforceTimeout: true
       });
 
       if (stdinRes.timedOut) {
@@ -187,13 +212,25 @@ export async function runCli(argv, io = {}) {
       }
 
       const hookParsed = parseClaudeHookPayload(stdinRes.text, cwd, {
-        maxReadBytes: configData.maxReadBytes
+        maxReadBytes: DEFAULT_MAX_READ_BYTES
       });
       if (hookParsed.warning) {
         err.write(`[context-preflight fail-open] ${hookParsed.warning}\n`);
       }
+      if (Array.isArray(hookParsed.incompleteReasons)) {
+        incompleteReasons.push(...hookParsed.incompleteReasons);
+      }
+
       const documents = hookParsed.documents;
-      if (documents.length === 0) return 0;
+      if (documents.length === 0) {
+        const uniqueReasons = [...new Set(incompleteReasons)];
+        if (uniqueReasons.length > 0) {
+          err.write(
+            `[context-preflight incomplete] Some content could not be fully inspected (reason: ${uniqueReasons.join(', ')}).\n`
+          );
+        }
+        return 0;
+      }
 
       const report = scanDocuments(documents, {
         config: configData,
@@ -201,13 +238,71 @@ export async function runCli(argv, io = {}) {
         includeDeprecated: opts['include-deprecated'],
         blockOn,
         enforceBuiltinSecrets: true,
-        rootDir: cwd
+        tolerantRepoPacks: true,
+        rootDir: cwd,
+        incomplete: incompleteReasons.length > 0
       });
+
+      if (Array.isArray(report.configWarnings)) {
+        incompleteReasons.push(...report.configWarnings);
+      }
+      if (Array.isArray(report.skippedFiles)) {
+        for (const s of report.skippedFiles) {
+          if (s?.reason) incompleteReasons.push(s.reason);
+        }
+      }
 
       const feedback = formatHookFeedback(report);
       if (feedback) err.write(`${feedback}\n`);
+
+      const uniqueReasons = [...new Set(incompleteReasons)];
+      if (report.summary.incomplete || uniqueReasons.length > 0) {
+        err.write(
+          `[context-preflight incomplete] Some content could not be fully inspected (reason: ${uniqueReasons.join(', ') || 'partial_scan'}).\n`
+        );
+      }
       return report.summary.exitCode;
     }
+
+    const loadedCfg = loadProjectConfig(cwd, opts.config);
+    const configData = loadedCfg.config;
+
+    // Strictly validate all bounded limits in config; never treat 0 or out-of-range values as unlimited
+    const maxReadBytes = resolveBoundedLimit(
+      configData.maxReadBytes,
+      DEFAULT_MAX_READ_BYTES,
+      DEFAULT_MAX_READ_BYTES,
+      1,
+      { fieldName: 'maxReadBytes' }
+    );
+    const maxTotalBytes = resolveBoundedLimit(
+      configData.maxTotalBytes,
+      DEFAULT_MAX_TOTAL_BYTES,
+      DEFAULT_MAX_TOTAL_BYTES,
+      1,
+      { fieldName: 'maxTotalBytes' }
+    );
+    const maxFiles = resolveBoundedLimit(
+      configData.maxFiles,
+      DEFAULT_MAX_FILES,
+      DEFAULT_MAX_FILES,
+      1,
+      { fieldName: 'maxFiles' }
+    );
+    const maxStdinBytes = resolveBoundedLimit(
+      configData.maxStdinBytes,
+      DEFAULT_MAX_STDIN_BYTES,
+      DEFAULT_MAX_STDIN_BYTES,
+      1,
+      { fieldName: 'maxStdinBytes' }
+    );
+    resolveBoundedLimit(
+      configData.hookTimeoutMs,
+      DEFAULT_HOOK_TIMEOUT_MS,
+      DEFAULT_HOOK_TIMEOUT_MS,
+      1,
+      { fieldName: 'hookTimeoutMs' }
+    );
 
     const useStdin =
       opts.stdin || (positionals.length === 1 && positionals[0] === '-');
@@ -215,7 +310,7 @@ export async function runCli(argv, io = {}) {
     let report;
     if (useStdin) {
       const documents = await readStdinDocument(io.stdin ?? process.stdin, {
-        maxBytes: configData.maxStdinBytes ?? DEFAULT_MAX_STDIN_BYTES
+        maxBytes: maxStdinBytes
       });
       report = scanDocuments(documents, {
         config: configData,
@@ -265,9 +360,9 @@ export async function runCli(argv, io = {}) {
           cwd,
           respectIgnore: !opts['no-ignore'],
           extraIgnore: configData.ignore ?? [],
-          maxReadBytes: configData.maxReadBytes,
-          maxTotalBytes: configData.maxTotalBytes,
-          maxFiles: configData.maxFiles
+          maxReadBytes,
+          maxTotalBytes,
+          maxFiles
         },
         (doc) => session.scanDocument(doc)
       );

@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { assertNoSymlinkAncestors } from './path-safety.js';
 
 export const HARD_SKIP_DIRS = new Set(['.git']);
 
@@ -38,6 +39,17 @@ const MANAGED_START = '# >>> context-preflight managed block >>>';
 const MANAGED_END = '# <<< context-preflight managed block <<<';
 const UNSAFE_PATTERN_CONTROL_RE = /[\x00-\x1f\x7f]/;
 const UNSAFE_GLOB_CHARS_RE = /[*?[\]\\]/;
+const SAFE_REASON_ID_RE = /^[a-z0-9][a-z0-9._/-]{1,79}$/i;
+
+function isSafeReasonId(reason) {
+  return (
+    typeof reason === 'string' &&
+    reason.length >= 2 &&
+    reason.length <= 80 &&
+    SAFE_REASON_ID_RE.test(reason) &&
+    !reason.includes('..')
+  );
+}
 
 export function toPosixPath(filePath) {
   return filePath.split(path.sep).join('/');
@@ -220,11 +232,19 @@ export function assertSafeIgnoreTarget(rootDir, targetFilePath) {
     throw new Error('Ignore target validation requires both rootDir and targetFilePath.');
   }
 
-  const realRoot = fs.realpathSync(rootDir);
+  const resolvedRoot = path.resolve(rootDir);
+  const realRoot = fs.realpathSync(resolvedRoot);
   const resolvedTarget = path.resolve(targetFilePath);
   const parentDir = path.dirname(resolvedTarget);
-  const realParent = fs.realpathSync(parentDir);
 
+  const ancestorCheck = assertNoSymlinkAncestors(resolvedRoot, resolvedTarget, {
+    allowMissingLeaf: true
+  });
+  if (!ancestorCheck.lexicallyInsideRoot) {
+    throw new Error('Refusing to modify ignore file outside repository root.');
+  }
+
+  const realParent = fs.realpathSync(parentDir);
   if (realParent !== realRoot && !realParent.startsWith(realRoot + path.sep)) {
     throw new Error('Refusing to modify ignore file outside repository root.');
   }
@@ -313,7 +333,23 @@ export function buildIgnoreUpdatePreview(rootDirOrTarget, targetFilePathOrSugges
   }
 
   const identity = assertSafeIgnoreTarget(rootDir, targetFilePath);
-  const existing = identity.existed ? fs.readFileSync(identity.targetFilePath, 'utf8') : '';
+  let existing = '';
+  let snapshot;
+  if (identity.existed) {
+    const rawBuf = fs.readFileSync(identity.targetFilePath);
+    const sha256 = crypto.createHash('sha256').update(rawBuf).digest('hex');
+    existing = rawBuf.toString('utf8');
+    snapshot = {
+      existed: true,
+      dev: identity.dev,
+      ino: identity.ino,
+      size: identity.size,
+      mtimeMs: identity.mtimeMs,
+      sha256
+    };
+  } else {
+    snapshot = { existed: false };
+  }
 
   const existingLines = new Set(
     existing
@@ -334,22 +370,41 @@ export function buildIgnoreUpdatePreview(rootDirOrTarget, targetFilePathOrSugges
     }
     if (seen.has(anchored)) continue;
     seen.add(anchored);
-    uniqueSuggestions.push({ pattern: anchored, reasons: item.reasons ?? [] });
+    const safeReasons = Array.isArray(item?.reasons)
+      ? item.reasons.filter((r) => isSafeReasonId(r))
+      : [];
+    uniqueSuggestions.push({ pattern: anchored, reasons: safeReasons });
   }
 
   const toAdd = uniqueSuggestions.filter((item) => !existingLines.has(item.pattern));
   const alreadyPresent = uniqueSuggestions.filter((item) => existingLines.has(item.pattern));
 
-  const renderManagedBlock = (entries, reasonMap) =>
-    [
+  const renderManagedBlock = (entries, reasonMap) => {
+    const allowedEntries = new Set(entries);
+    const blockLines = [
       MANAGED_START,
       '# Added explicitly by context-preflight --apply-ignore (safe to edit or remove)',
       ...entries.flatMap((pat) => {
-        const reasons = reasonMap.get(pat) ?? [];
-        return reasons.length > 0 ? [`# Reason: ${reasons.join(', ')}`, pat] : [pat];
+        const rawReasons = reasonMap.get(pat) ?? [];
+        const safeReasons = rawReasons.filter((r) => isSafeReasonId(r));
+        return safeReasons.length > 0 ? [`# Reason: ${safeReasons.join(', ')}`, pat] : [pat];
       }),
       MANAGED_END
-    ].join('\n');
+    ];
+
+    const block = blockLines.join('\n');
+    // Final defense-in-depth assertion: no comment line may inject newlines, and every non-comment line must be in allowedEntries
+    for (const line of block.split('\n')) {
+      if (line.includes('\r')) {
+        throw new Error('Refusing to render ignore block containing carriage return characters.');
+      }
+      if (line.startsWith('#')) continue;
+      if (!allowedEntries.has(line)) {
+        throw new Error('Refusing to render ignore block with unexpected non-comment entry.');
+      }
+    }
+    return block;
+  };
 
   const reasonMap = new Map(uniqueSuggestions.map((s) => [s.pattern, s.reasons]));
   const startIdx = existing.indexOf(MANAGED_START);
@@ -390,6 +445,7 @@ export function buildIgnoreUpdatePreview(rootDirOrTarget, targetFilePathOrSugges
     rootDir,
     targetFilePath: identity.targetFilePath,
     identity,
+    snapshot,
     existed: identity.existed,
     toAdd,
     alreadyPresent,
@@ -401,14 +457,39 @@ export function buildIgnoreUpdatePreview(rootDirOrTarget, targetFilePathOrSugges
 
 export function writeIgnoreUpdate(preview) {
   const current = assertSafeIgnoreTarget(preview.rootDir, preview.targetFilePath);
-  if (current.existed !== preview.identity.existed) {
-    throw new Error('Ignore target existence changed after preview; aborting write.');
-  }
-  if (
-    current.existed &&
-    (current.dev !== preview.identity.dev || current.ino !== preview.identity.ino)
-  ) {
-    throw new Error('Ignore target identity changed after preview; aborting write.');
+  const snap = preview.snapshot ?? preview.identity;
+
+  if (snap.existed === false) {
+    if (current.existed) {
+      throw new Error(
+        'Ignore target was created after preview; aborting write. Please re-run preview.'
+      );
+    }
+  } else {
+    if (!current.existed) {
+      throw new Error(
+        'Ignore target was removed after preview; aborting write. Please re-run preview.'
+      );
+    }
+    if (
+      current.dev !== snap.dev ||
+      current.ino !== snap.ino ||
+      current.size !== snap.size ||
+      current.mtimeMs !== snap.mtimeMs
+    ) {
+      throw new Error(
+        'Ignore target changed after preview; aborting write to preserve edits. Please re-run preview.'
+      );
+    }
+    if (snap.sha256) {
+      const currentBuf = fs.readFileSync(preview.targetFilePath);
+      const currentSha256 = crypto.createHash('sha256').update(currentBuf).digest('hex');
+      if (currentSha256 !== snap.sha256) {
+        throw new Error(
+          'Ignore target content hash changed after preview; aborting write to preserve edits. Please re-run preview.'
+        );
+      }
+    }
   }
 
   const dir = path.dirname(preview.targetFilePath);

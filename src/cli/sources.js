@@ -2,22 +2,27 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { loadIgnoreMatcher, toPosixPath } from '../core/ignore.js';
+import {
+  DEFAULT_HOOK_TIMEOUT_MS,
+  DEFAULT_MAX_FILES,
+  DEFAULT_MAX_READ_BYTES,
+  DEFAULT_MAX_STDIN_BYTES,
+  DEFAULT_MAX_TOTAL_BYTES,
+  resolveBoundedLimit
+} from '../core/limits.js';
+import { assertNoSymlinkAncestors } from '../core/path-safety.js';
 import { sanitizeDisplayText } from '../core/redact.js';
 
-export const DEFAULT_MAX_READ_BYTES = 2 * 1024 * 1024; // 2 MiB per file
-export const DEFAULT_MAX_TOTAL_BYTES = 20 * 1024 * 1024; // 20 MiB total per scan
-export const DEFAULT_MAX_FILES = 2000;
-export const DEFAULT_MAX_STDIN_BYTES = 1 * 1024 * 1024; // 1 MiB
-export const DEFAULT_HOOK_TIMEOUT_MS = 3000; // 3 seconds
+export {
+  DEFAULT_HOOK_TIMEOUT_MS,
+  DEFAULT_MAX_FILES,
+  DEFAULT_MAX_READ_BYTES,
+  DEFAULT_MAX_STDIN_BYTES,
+  DEFAULT_MAX_TOTAL_BYTES,
+  resolveBoundedLimit
+};
 
 const CONTROL_CHARS_RE = /[\x00-\x1f\x7f]/;
-
-export function resolveBoundedLimit(configured, hardMax) {
-  if (Number.isInteger(configured) && configured > 0) {
-    return Math.min(configured, hardMax);
-  }
-  return hardMax;
-}
 
 export function isBinaryBuffer(buf) {
   const len = Math.min(buf.length, 8192);
@@ -55,9 +60,27 @@ export function walkFilesAndScan(targetPaths, options = {}, onDocument) {
     maxFiles: cfgMaxFiles
   } = options;
 
-  const maxReadBytes = resolveBoundedLimit(cfgMaxRead, DEFAULT_MAX_READ_BYTES);
-  const maxTotalBytes = resolveBoundedLimit(cfgMaxTotal, DEFAULT_MAX_TOTAL_BYTES);
-  const maxFiles = resolveBoundedLimit(cfgMaxFiles, DEFAULT_MAX_FILES);
+  const maxReadBytes = resolveBoundedLimit(
+    cfgMaxRead,
+    DEFAULT_MAX_READ_BYTES,
+    DEFAULT_MAX_READ_BYTES,
+    1,
+    { fieldName: 'maxReadBytes', onInvalid: 'fallback' }
+  );
+  const maxTotalBytes = resolveBoundedLimit(
+    cfgMaxTotal,
+    DEFAULT_MAX_TOTAL_BYTES,
+    DEFAULT_MAX_TOTAL_BYTES,
+    1,
+    { fieldName: 'maxTotalBytes', onInvalid: 'fallback' }
+  );
+  const maxFiles = resolveBoundedLimit(
+    cfgMaxFiles,
+    DEFAULT_MAX_FILES,
+    DEFAULT_MAX_FILES,
+    1,
+    { fieldName: 'maxFiles', onInvalid: 'fallback' }
+  );
 
   const rootDir = path.resolve(cwd);
   const matcher = loadIgnoreMatcher(rootDir, { respectIgnore, extraPatterns: extraIgnore });
@@ -187,10 +210,9 @@ export function walkFilesAndScan(targetPaths, options = {}, onDocument) {
     }
 
     visitedFiles.add(absPath);
-    if (isBinaryBuffer(buf)) return;
-
     filesScanned += 1;
     totalBytesRead += buf.length;
+    if (isBinaryBuffer(buf)) return;
 
     const doc = createTextDocument(displayPath, buf.toString('utf8'), 'file', lstat.size, {
       rawRelPath: isOutsideRoot ? null : relPosix,
@@ -202,6 +224,42 @@ export function walkFilesAndScan(targetPaths, options = {}, onDocument) {
   for (const t of resolvedTargets) {
     if (budgetExceeded) break;
     const abs = path.resolve(rootDir, t);
+    const relRaw = path.relative(rootDir, abs);
+    const isOutsideRoot = relRaw.startsWith('..') || path.isAbsolute(relRaw);
+    const displayPath = !isOutsideRoot && relRaw ? toPosixPath(relRaw) : path.basename(abs);
+
+    // Check every ancestor component from rootDir to explicit target for symlinks & root escape
+    let ancestorCheck;
+    try {
+      ancestorCheck = assertNoSymlinkAncestors(rootDir, abs, { allowMissingLeaf: false });
+    } catch (err) {
+      if (err && err.code === 'SYMLINK') {
+        recordSkip(displayPath, 'symlink');
+        continue;
+      }
+      if (err && err.code === 'ENOENT') {
+        throw new Error(`Path not found: ${sanitizeDisplayText(displayPath, 200)}`);
+      }
+      recordSkip(displayPath, err?.code || 'FS_ERROR');
+      continue;
+    }
+
+    if (ancestorCheck.lexicallyInsideRoot) {
+      try {
+        const realTarget = fs.realpathSync(abs);
+        if (
+          realTarget !== ancestorCheck.realRoot &&
+          !realTarget.startsWith(ancestorCheck.realRoot + path.sep)
+        ) {
+          recordSkip(displayPath, 'symlink');
+          continue;
+        }
+      } catch (err) {
+        recordSkip(displayPath, err?.code || 'FS_ERROR');
+        continue;
+      }
+    }
+
     walk(abs, true);
   }
 
@@ -369,8 +427,26 @@ export function collectGitDiffDocuments({ cwd, staged = false, diffRef = null })
 
 export function readStdinRaw(
   stream = process.stdin,
-  { maxBytes = DEFAULT_MAX_STDIN_BYTES, timeoutMs = 0 } = {}
+  { maxBytes = DEFAULT_MAX_STDIN_BYTES, timeoutMs, enforceTimeout = false } = {}
 ) {
+  const effectiveMaxBytes = resolveBoundedLimit(
+    maxBytes,
+    DEFAULT_MAX_STDIN_BYTES,
+    DEFAULT_MAX_STDIN_BYTES,
+    1,
+    { fieldName: 'maxStdinBytes', onInvalid: 'fallback' }
+  );
+  const shouldTimeout = enforceTimeout || (timeoutMs !== undefined && timeoutMs !== null);
+  const effectiveTimeoutMs = shouldTimeout
+    ? resolveBoundedLimit(
+        timeoutMs,
+        DEFAULT_HOOK_TIMEOUT_MS,
+        DEFAULT_HOOK_TIMEOUT_MS,
+        1,
+        { fieldName: 'hookTimeoutMs', onInvalid: 'fallback' }
+      )
+    : 0;
+
   return new Promise((resolve, reject) => {
     const chunks = [];
     let bytesRead = 0;
@@ -406,7 +482,7 @@ export function readStdinRaw(
       if (settled) return;
       const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk), 'utf8');
       bytesRead += buf.length;
-      if (maxBytes > 0 && bytesRead > maxBytes) {
+      if (bytesRead > effectiveMaxBytes) {
         finish({ text: '', exceeded: true, timedOut: false, bytesRead });
         return;
       }
@@ -438,7 +514,7 @@ export function readStdinRaw(
       reject(err);
     }
 
-    if (timeoutMs > 0) {
+    if (effectiveTimeoutMs > 0) {
       timer = setTimeout(() => {
         finish({
           text: Buffer.concat(chunks).toString('utf8'),
@@ -446,7 +522,7 @@ export function readStdinRaw(
           timedOut: true,
           bytesRead
         });
-      }, timeoutMs);
+      }, effectiveTimeoutMs);
     }
 
     stream.on('data', onData);

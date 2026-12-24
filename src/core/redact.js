@@ -22,7 +22,8 @@ export const KNOWN_SECRET_PATTERNS = [
   }
 ];
 
-const URL_CANDIDATE_RE = /(https?:\/\/)([^\s'"<>`]+)/gi;
+const URL_CANDIDATE_RE = /(https?:\/\/)((?:(?!https?:\/\/)[^\s'"`<>()[\]{},;])+)/gi;
+const URL_CRED_FALLBACK_RE = /(https?:\/\/)([^@\s'"`,;()[\]{}<>/?#]+)@/gi;
 
 const HIGH_ENTROPY_ASSIGNMENT_RE =
   /(?:['"]([A-Za-z0-9_.-]{0,40}(?:api[_-]?key|secret|token|password|passwd|auth[_-]?key|access[_-]?key)[A-Za-z0-9_.-]{0,40})['"]|\b([A-Za-z0-9_.-]{0,40}(?:api[_-]?key|secret|token|password|passwd|auth[_-]?key|access[_-]?key)[A-Za-z0-9_.-]{0,40}))\s*[:=]\s*['"]?([A-Za-z0-9+/=_-]{24,128})['"]?/gi;
@@ -96,6 +97,8 @@ export function findUrlCredentialMatches(text) {
   if (!input || !input.includes('://')) return [];
 
   const matches = [];
+  const seenRanges = new Set();
+
   URL_CANDIDATE_RE.lastIndex = 0;
   let match;
   while ((match = URL_CANDIDATE_RE.exec(input)) !== null) {
@@ -131,12 +134,38 @@ export function findUrlCredentialMatches(text) {
     }
 
     if (confirmed) {
+      const start = schemeEnd;
+      const end = schemeEnd + atIdx;
+      const key = `${start}:${end}`;
+      if (!seenRanges.has(key)) {
+        seenRanges.add(key);
+        matches.push({
+          start,
+          end,
+          raw: userinfo,
+          kind: 'url-credentials',
+          url: cleanUrl
+        });
+      }
+    }
+  }
+
+  // Defense-in-depth fallback for malformed or truncated URL credentials
+  URL_CRED_FALLBACK_RE.lastIndex = 0;
+  while ((match = URL_CRED_FALLBACK_RE.exec(input)) !== null) {
+    const scheme = match[1];
+    const userinfo = match[2];
+    const start = match.index + scheme.length;
+    const end = start + userinfo.length;
+    const key = `${start}:${end}`;
+    if (!seenRanges.has(key)) {
+      seenRanges.add(key);
       matches.push({
-        start: schemeEnd,
-        end: schemeEnd + atIdx,
+        start,
+        end,
         raw: userinfo,
         kind: 'url-credentials',
-        url: cleanUrl
+        url: match[0]
       });
     }
   }

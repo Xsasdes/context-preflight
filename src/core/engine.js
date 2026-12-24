@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { BUILTIN_RULES } from '../rules/index.js';
 import { normalizeSafeIgnorePattern } from './ignore.js';
-import { sanitizeDisplayText } from './redact.js';
+import { assertSafeFilePath } from './path-safety.js';
+import { redactText, sanitizeDisplayText } from './redact.js';
 import {
   DEFAULT_RULEPACK_PATH,
   RULEPACK_SCHEMA,
@@ -11,19 +12,71 @@ import {
 } from './rulepack.js';
 
 export const SEVERITY_RANK = { none: 0, info: 1, warn: 2, error: 3 };
+export const MAX_CONFIG_BYTES = 256 * 1024; // 256 KiB
+
+function isSensitiveOrUnsafePath(rawRelPath) {
+  if (typeof rawRelPath !== 'string' || !rawRelPath) return false;
+  return (
+    redactText(rawRelPath) !== rawRelPath ||
+    sanitizeDisplayText(rawRelPath, 0) !== rawRelPath
+  );
+}
 
 export function loadProjectConfig(rootDir, explicitConfigPath) {
-  const target = explicitConfigPath
+  const isExplicit = Boolean(explicitConfigPath);
+  const target = isExplicit
     ? path.resolve(explicitConfigPath)
     : rootDir
       ? path.join(rootDir, '.context-preflight.json')
       : null;
 
-  if (!target || !fs.existsSync(target)) {
+  if (!target) {
     return { configPath: null, config: {} };
   }
+
+  let lstat;
+  try {
+    if (isExplicit) {
+      if (rootDir) {
+        const checked = assertSafeFilePath(rootDir, target, { requireInsideRoot: false });
+        lstat = checked.lstat;
+      } else {
+        lstat = fs.lstatSync(target);
+        if (lstat.isSymbolicLink()) {
+          const err = new Error('Refusing to load symlinked configuration file.');
+          err.code = 'SYMLINK';
+          throw err;
+        }
+      }
+    } else {
+      const checked = assertSafeFilePath(rootDir, target, { requireInsideRoot: true });
+      lstat = checked.lstat;
+    }
+  } catch (err) {
+    if (!isExplicit && err && err.code === 'ENOENT') {
+      return { configPath: null, config: {} };
+    }
+    throw err;
+  }
+
+  if (!lstat.isFile()) {
+    throw new Error('Configuration file must be a regular file.');
+  }
+  if (lstat.size > MAX_CONFIG_BYTES) {
+    throw new Error(`Configuration file exceeds maximum size (${MAX_CONFIG_BYTES} bytes).`);
+  }
+
   const raw = fs.readFileSync(target, 'utf8');
-  return { configPath: target, config: JSON.parse(raw) };
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new Error('Invalid JSON in configuration file.');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Configuration file must contain a JSON object.');
+  }
+  return { configPath: target, config: parsed };
 }
 
 function parseDisableDirective(lineText, directiveName) {
@@ -65,13 +118,15 @@ function resolveRepoRulepackPath(rootDir, packPath) {
   if (!rootDir) {
     throw new Error('Cannot resolve repository rulepack without rootDir.');
   }
-  const realRoot = fs.realpathSync(rootDir);
-  const candidate = path.resolve(rootDir, packPath);
-  const realPack = fs.realpathSync(candidate);
-  if (realPack !== realRoot && !realPack.startsWith(realRoot + path.sep)) {
-    throw new Error('Refusing to load repository rulepack outside repository root.');
+  if (typeof packPath !== 'string' || !packPath.trim()) {
+    throw new Error('Invalid repository rulepack path.');
   }
-  return realPack;
+  const candidate = path.resolve(rootDir, packPath);
+  const checked = assertSafeFilePath(rootDir, candidate, { requireInsideRoot: true });
+  if (!checked.lstat.isFile()) {
+    throw new Error('Repository rulepack must be a regular file.');
+  }
+  return checked.realTarget;
 }
 
 /**
@@ -100,33 +155,53 @@ export function createScanSession(options = {}) {
     includeDeprecated = false,
     blockOn = 'error',
     enforceBuiltinSecrets = false,
+    tolerantRepoPacks = false,
     rootDir = process.cwd()
   } = options;
 
   const loadedPacks = [];
+  const rulepackRules = [];
+  const configWarnings = [];
+  let repoConfigIncomplete = false;
+
   const defaultPack = loadRulepackFile(DEFAULT_RULEPACK_PATH);
   loadedPacks.push({ pack: defaultPack, trustedSource: 'builtin' });
+  rulepackRules.push(
+    ...compileRulepack(defaultPack, { includeDeprecated, trustedSource: 'builtin' })
+  );
 
-  for (const repoPackPath of config.rulepacks ?? []) {
-    const safePath = resolveRepoRulepackPath(rootDir, repoPackPath);
-    loadedPacks.push({ pack: loadRulepackFile(safePath), trustedSource: 'repo' });
+  const repoPackList = Array.isArray(config.rulepacks) ? config.rulepacks : [];
+  for (const repoPackPath of repoPackList) {
+    try {
+      const safePath = resolveRepoRulepackPath(rootDir, repoPackPath);
+      const pack = loadRulepackFile(safePath);
+      const compiled = compileRulepack(pack, { includeDeprecated, trustedSource: 'repo' });
+      loadedPacks.push({ pack, trustedSource: 'repo' });
+      rulepackRules.push(...compiled);
+    } catch (err) {
+      if (!tolerantRepoPacks) {
+        throw err;
+      }
+      repoConfigIncomplete = true;
+      configWarnings.push('invalid_repo_rulepack');
+    }
   }
 
   for (const explicitPackPath of extraPacks) {
-    loadedPacks.push({
-      pack: loadRulepackFile(path.resolve(explicitPackPath)),
-      trustedSource: 'explicit'
-    });
+    const pack = loadRulepackFile(path.resolve(explicitPackPath));
+    const compiled = compileRulepack(pack, { includeDeprecated, trustedSource: 'explicit' });
+    loadedPacks.push({ pack, trustedSource: 'explicit' });
+    rulepackRules.push(...compiled);
   }
 
-  const rulepackRules = loadedPacks.flatMap(({ pack, trustedSource }) =>
-    compileRulepack(pack, { includeDeprecated, trustedSource })
-  );
-
   const allRules = [...BUILTIN_RULES, ...rulepackRules];
-  const ruleOverrides = config.rules ?? {};
+  const ruleOverrides =
+    config.rules && typeof config.rules === 'object' && !Array.isArray(config.rules)
+      ? config.rules
+      : {};
   const findings = [];
   const ignoreMap = new Map();
+  const omittedSensitiveIgnorePaths = new Set();
   let documentsScanned = 0;
 
   function scanDocument(doc) {
@@ -190,8 +265,12 @@ export function createScanSession(options = {}) {
     );
 
     const safeFile = sanitizeDisplayText(doc.displayPath, 200);
-    const rawIgnoreCandidate =
+    const hasSensitivePath =
       doc.sourceType === 'file' && !doc.isOutsideRoot && doc.rawRelPath
+        ? isSensitiveOrUnsafePath(doc.rawRelPath)
+        : false;
+    const rawIgnoreCandidate =
+      doc.sourceType === 'file' && !doc.isOutsideRoot && doc.rawRelPath && !hasSensitivePath
         ? normalizeSafeIgnorePattern(doc.rawRelPath)
         : null;
 
@@ -216,10 +295,14 @@ export function createScanSession(options = {}) {
 
       findings.push(sanitizedFinding);
 
-      if (f.suggestIgnore && rawIgnoreCandidate) {
-        const existing = ignoreMap.get(rawIgnoreCandidate) ?? new Set();
-        existing.add(f.ruleId);
-        ignoreMap.set(rawIgnoreCandidate, existing);
+      if (f.suggestIgnore) {
+        if (hasSensitivePath) {
+          omittedSensitiveIgnorePaths.add(doc.rawRelPath);
+        } else if (rawIgnoreCandidate) {
+          const existing = ignoreMap.get(rawIgnoreCandidate) ?? new Set();
+          existing.add(f.ruleId);
+          ignoreMap.set(rawIgnoreCandidate, existing);
+        }
       }
     }
   }
@@ -244,7 +327,7 @@ export function createScanSession(options = {}) {
       .sort((a, b) => a.pattern.localeCompare(b.pattern));
 
     const exitCode = computeExitCode(findings, blockOn);
-    const isIncomplete = Boolean(incomplete || skippedFiles.length > 0);
+    const isIncomplete = Boolean(incomplete || repoConfigIncomplete || skippedFiles.length > 0);
     const outcome =
       exitCode === 2
         ? 'block'
@@ -269,11 +352,13 @@ export function createScanSession(options = {}) {
         exitCode,
         incomplete: isIncomplete,
         skippedCount: skippedFiles.length,
+        omittedSensitiveIgnoreSuggestions: omittedSensitiveIgnorePaths.size,
         outcome
       },
       findings,
       skippedFiles,
-      ignoreSuggestions
+      ignoreSuggestions,
+      ...(configWarnings.length > 0 ? { configWarnings } : {})
     };
   }
 

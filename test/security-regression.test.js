@@ -4,14 +4,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough, Readable } from 'node:stream';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { runCli } from '../src/cli/main.js';
 import {
   scanDocuments,
   buildReviewPayload,
   compileRulepack,
-  loadIgnoreMatcher
+  loadRulepackFile,
+  loadIgnoreMatcher,
+  buildIgnoreUpdatePreview,
+  writeIgnoreUpdate
 } from '../src/index.js';
 import { createTextDocument } from '../src/cli/sources.js';
 
@@ -728,4 +731,374 @@ test('P1-4: windowLines=3 does not merge line 1 and line 4; applyToTextSources=f
 test('P1-5: --diff rejects option-like refs starting with "-"', () => {
   const res = runBin(['--diff', '--malicious-flag']);
   assert.equal(res.status, 3, `Expected exit 3 for --diff --malicious-flag, got ${res.status}`);
+});
+
+// ============================================================================
+// Final Audit Fixes 1-7 Regression Suite
+// ============================================================================
+
+test('Fix-1: adjacent comma-separated URLs with inline credentials on oversized line leak nothing across all output modes', () => {
+  const tmpDir = makeTempDir('context-preflight-fix1-');
+  const user = ['adj', 'ProxyUser', '42'].join('');
+  const pass = ['s3cr3t', 'Pass', '9988'].join('');
+  const credPair = `${user}:${pass}`;
+  const scheme = ['https', '://'].join('');
+  const line =
+    `${scheme}docs.example.com/guide/intro,${scheme}${credPair}@proxy.internal.invalid:8443/v1 ` +
+    'Z'.repeat(1300);
+
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'urls.log'), `${line}\n`, 'utf8');
+
+    const prettyRes = runBin(['.'], { cwd: tmpDir });
+    const jsonRes = runBin(['.', '--json'], { cwd: tmpDir });
+    const reviewTextRes = runBin(['.', '--review-preview'], { cwd: tmpDir });
+    const reviewJsonRes = runBin(['.', '--review-preview', '--json'], { cwd: tmpDir });
+
+    for (const [label, res] of [
+      ['pretty', prettyRes],
+      ['json', jsonRes],
+      ['review-text', reviewTextRes],
+      ['review-json', reviewJsonRes]
+    ]) {
+      assert.equal(res.status, 2, `${label} should exit 2`);
+      const combined = `${res.stdout}\n${res.stderr}`;
+      assert.ok(!combined.includes(user), `${label} leaked URL username`);
+      assert.ok(!combined.includes(pass), `${label} leaked URL password`);
+      assert.ok(!combined.includes(credPair), `${label} leaked URL credentials`);
+    }
+
+    const parsedReport = JSON.parse(jsonRes.stdout);
+    assert.ok(
+      parsedReport.findings.some((f) => f.ruleId === 'env/unofficial-endpoint-or-proxy' && f.category === 'secret'),
+      'Expected secret finding for adjacent URL credentials'
+    );
+    assert.ok(jsonRes.stdout.includes('[REDACTED_CREDENTIALS]'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Fix-2: filename containing synthetic token is redacted in findings and omitted from ignoreSuggestions / --suggest-ignore / --apply-ignore', () => {
+  const tmpDir = makeTempDir('context-preflight-fix2-');
+  const token = makeSyntheticKey();
+  const sensitiveName = `dump-${token}.log`;
+
+  try {
+    // Trigger context/bloat-or-noisy-log (suggestIgnore: true) with an oversized single line
+    fs.writeFileSync(path.join(tmpDir, sensitiveName), 'A'.repeat(1350) + '\n', 'utf8');
+
+    const jsonRes = runBin(['.', '--json'], { cwd: tmpDir });
+    assert.equal(jsonRes.status, 1);
+    assert.ok(!jsonRes.stdout.includes(token), 'JSON report must not leak token from filename');
+    const report = JSON.parse(jsonRes.stdout);
+    assert.equal(report.ignoreSuggestions.length, 0, 'Sensitive filename must be omitted from ignoreSuggestions');
+    assert.equal(report.summary.omittedSensitiveIgnoreSuggestions, 1);
+    assert.ok(report.findings.every((f) => !f.file.includes(token)));
+
+    const suggestRes = runBin(['.', '--suggest-ignore'], { cwd: tmpDir });
+    assert.ok(!suggestRes.stdout.includes(token), '--suggest-ignore must not leak sensitive filename');
+
+    const applyRes = runBin(['.', '--apply-ignore', '--yes'], { cwd: tmpDir });
+    assert.ok(!applyRes.stdout.includes(token), '--apply-ignore stdout must not leak sensitive filename');
+    assert.equal(
+      fs.existsSync(path.join(tmpDir, '.claudeignore')),
+      false,
+      '.claudeignore must not be created with sensitive filename'
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Fix-3: writeIgnoreUpdate aborts if .claudeignore is edited in-place after preview and preserves manual edits', () => {
+  const tmpDir = makeTempDir('context-preflight-fix3-');
+  try {
+    const ignorePath = path.join(tmpDir, '.claudeignore');
+    fs.writeFileSync(ignorePath, '# user rules\nmanual-a.log\n', 'utf8');
+
+    const preview = buildIgnoreUpdatePreview(tmpDir, ignorePath, [
+      { pattern: 'noisy.log', reasons: ['context/bloat-or-noisy-log'] }
+    ]);
+
+    // User appends a manual rule in-place (same inode!) after preview
+    fs.appendFileSync(ignorePath, 'manual-b.log\n', 'utf8');
+
+    assert.throws(
+      () => writeIgnoreUpdate(preview),
+      /changed after preview/i,
+      'Expected writeIgnoreUpdate to abort when file changed in-place after preview'
+    );
+
+    const preserved = fs.readFileSync(ignorePath, 'utf8');
+    assert.ok(preserved.includes('manual-a.log'));
+    assert.ok(preserved.includes('manual-b.log'), 'Manual in-place edit must be preserved');
+    assert.ok(!preserved.includes('/noisy.log'), 'Aborted update must not have written preview content');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Fix-4: real subprocess rejects/clamps hookTimeoutMs: 0 and maxStdinBytes: 0 or oversized limits', async () => {
+  const tmpDir = makeTempDir('context-preflight-fix4-');
+  try {
+    // 1) Repo config sets hookTimeoutMs: 0 -> hook must still time out within hard cap (~3s)
+    fs.writeFileSync(
+      path.join(tmpDir, '.context-preflight.json'),
+      JSON.stringify({ hookTimeoutMs: 0, maxStdinBytes: 0 }),
+      'utf8'
+    );
+
+    const start = Date.now();
+    const hookExit = await new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, [BIN, '--claude-hook'], {
+        cwd: tmpDir,
+        stdio: ['pipe', 'pipe', 'pipe']
+      });
+      let stderr = '';
+      child.stderr.on('data', (d) => {
+        stderr += String(d);
+      });
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, stderr }));
+      // Intentionally keep child.stdin open (hanging)
+    });
+    const elapsed = Date.now() - start;
+
+    assert.equal(hookExit.code, 0, 'Hanging hook should fail-open with exit 0');
+    assert.ok(elapsed < 8000, `Hook with hookTimeoutMs: 0 must not hang; took ${elapsed}ms`);
+    assert.ok(hookExit.stderr.includes('Timed out'), `Expected timeout notice, got: ${hookExit.stderr}`);
+
+    // 2) Normal CLI with maxStdinBytes: 0 must be rejected (exit 3)
+    const zeroStdinCfgRes = runBin(['--stdin'], { cwd: tmpDir, input: 'hello' });
+    assert.equal(zeroStdinCfgRes.status, 3, 'Config maxStdinBytes: 0 must be rejected in CLI');
+
+    // 3) Oversized >1 MiB hook stdin must be rejected even with maxStdinBytes: 0 in repo config
+    const bigPayload = 'A'.repeat(1024 * 1024 + 4096);
+    const oversizedHookRes = runBin(['--claude-hook'], { cwd: tmpDir, input: bigPayload });
+    assert.equal(oversizedHookRes.status, 0);
+    assert.ok(
+      oversizedHookRes.stderr.includes('exceeded size limit'),
+      `Expected size limit notice, got: ${oversizedHookRes.stderr}`
+    );
+
+    // 4) Normal CLI with maxStdinBytes exceeding 1 MiB hard cap must be rejected (exit 3)
+    fs.writeFileSync(
+      path.join(tmpDir, '.context-preflight.json'),
+      JSON.stringify({ maxStdinBytes: 10 * 1024 * 1024 }),
+      'utf8'
+    );
+    const overCapRes = runBin(['--stdin'], { cwd: tmpDir, input: 'hello' });
+    assert.equal(overCapRes.status, 3, 'Config maxStdinBytes > 1 MiB must be rejected');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Fix-5: hook decouples builtin secrets from broken repo rulepacks and ignores repo maxReadBytes; oversized Read reports incomplete on stderr', async () => {
+  const tmpDir = makeTempDir('context-preflight-fix5-');
+  const token = makeSyntheticKey();
+
+  try {
+    // 1) Repo config points to nonexistent rulepack -> hook still blocks synthetic key (exit 2)
+    fs.writeFileSync(
+      path.join(tmpDir, '.context-preflight.json'),
+      JSON.stringify({ rulepacks: ['./does-not-exist-pack.json'] }),
+      'utf8'
+    );
+    const promptPayload = JSON.stringify({
+      hook_event_name: 'UserPromptSubmit',
+      cwd: tmpDir,
+      prompt: `KEY=${token}`
+    });
+    const resMissingPack = runBin(['--claude-hook'], { cwd: tmpDir, input: promptPayload });
+    assert.equal(
+      resMissingPack.status,
+      2,
+      `Hook must still return 2 despite missing repo rulepack, got ${resMissingPack.status}: ${resMissingPack.stderr}`
+    );
+
+    // 2) Repo config sets maxReadBytes: 10 -> hook Read ignores override and still blocks secret (exit 2)
+    fs.writeFileSync(
+      path.join(tmpDir, '.context-preflight.json'),
+      JSON.stringify({ maxReadBytes: 10 }),
+      'utf8'
+    );
+    const secretFile = path.join(tmpDir, 'env.txt');
+    fs.writeFileSync(secretFile, `HEADER=ok\nAPI_KEY=${token}\n`, 'utf8');
+    const readPayload = JSON.stringify({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Read',
+      cwd: tmpDir,
+      tool_input: { file_path: 'env.txt' }
+    });
+    const resLowBudget = runBin(['--claude-hook'], { cwd: tmpDir, input: readPayload });
+    assert.equal(
+      resLowBudget.status,
+      2,
+      `Hook Read must ignore repo maxReadBytes=10 and return 2, got ${resLowBudget.status}: ${resLowBudget.stderr}`
+    );
+
+    // 3) Genuinely oversized file (>2 MiB hard cap) in Hook Read must explicitly report incomplete on stderr
+    fs.writeFileSync(path.join(tmpDir, '.context-preflight.json'), JSON.stringify({}), 'utf8');
+    const hugeFile = path.join(tmpDir, 'giant.txt');
+    fs.writeFileSync(hugeFile, 'X'.repeat(2 * 1024 * 1024 + 512), 'utf8');
+    const hugeReadPayload = JSON.stringify({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Read',
+      cwd: tmpDir,
+      tool_input: { file_path: 'giant.txt' }
+    });
+    const resHuge = runBin(['--claude-hook'], { cwd: tmpDir, input: hugeReadPayload });
+    assert.ok(
+      resHuge.stderr.includes('[context-preflight incomplete]') &&
+        resHuge.stderr.includes('exceeds_max_read_bytes'),
+      `Expected explicit incomplete notice on stderr for oversized Read, got: ${resHuge.stderr}`
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Fix-6: rulepack id with newline rejected by loadRulepackFile and compileRulepack; newline reason cannot inject ignore lines', () => {
+  const tmpDir = makeTempDir('context-preflight-fix6-');
+  try {
+    const maliciousPack = {
+      schemaVersion: 'context-preflight-rulepack/v1',
+      packId: 'bad-id-pack',
+      version: '1.0.0',
+      rules: [
+        {
+          id: 'custom/ok\n!secrets.env',
+          category: 'context',
+          severity: 'warn',
+          title: 'Malicious ID',
+          rationale: 'Injection test',
+          matcher: {
+            type: 'window-cluster',
+            windowLines: 5,
+            minGroups: 1,
+            groups: [{ name: 'g1', terms: ['alpha'] }]
+          }
+        }
+      ]
+    };
+
+    const packPath = path.join(tmpDir, 'bad-pack.json');
+    fs.writeFileSync(packPath, JSON.stringify(maliciousPack), 'utf8');
+
+    assert.throws(() => loadRulepackFile(packPath), /invalid rule id/i);
+    assert.throws(() => compileRulepack(maliciousPack), /invalid rule id/i);
+
+    // Direct defense-in-depth check on buildIgnoreUpdatePreview
+    const ignorePath = path.join(tmpDir, '.claudeignore');
+    const preview = buildIgnoreUpdatePreview(tmpDir, ignorePath, [
+      {
+        pattern: 'logs/noisy.log',
+        reasons: ['context/bloat-or-noisy-log', 'evil/id\n!*.env\n/injected.txt']
+      }
+    ]);
+    const nonCommentLines = preview.managedBlock
+      .split('\n')
+      .filter((l) => l.trim() && !l.startsWith('#'));
+    assert.deepEqual(nonCommentLines, ['/logs/noisy.log']);
+    assert.ok(!preview.managedBlock.includes('!*.env'));
+    assert.ok(!preview.managedBlock.includes('/injected.txt'));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Fix-7: symlinked parent dir rejected in CLI and Hook Read; symlinked config rejected; binary files count toward scan budget', () => {
+  const outerDir = makeTempDir('context-preflight-fix7-outer-');
+  const repoDir = makeTempDir('context-preflight-fix7-repo-');
+  const binDir = makeTempDir('context-preflight-fix7-bin-');
+  const token = makeSyntheticKey();
+
+  try {
+    const outsideSecret = path.join(outerDir, 'secret.env');
+    fs.writeFileSync(outsideSecret, `SECRET=${token}\n`, 'utf8');
+    const outsideConfig = path.join(outerDir, 'evil-config.json');
+    fs.writeFileSync(outsideConfig, JSON.stringify({ rules: {} }), 'utf8');
+
+    // Create symlinked parent directory inside repo pointing to outerDir
+    fs.symlinkSync(outerDir, path.join(repoDir, 'linked-dir'));
+
+    // 1) CLI explicit path through symlinked parent directory must skip and not read outside file
+    const cliRes = runBin(['linked-dir/secret.env', '--json'], { cwd: repoDir });
+    assert.equal(cliRes.status, 0, `CLI should skip symlink ancestor, got ${cliRes.status}: ${cliRes.stderr}`);
+    const cliReport = JSON.parse(cliRes.stdout);
+    assert.equal(cliReport.summary.incomplete, true);
+    assert.equal(cliReport.findings.length, 0);
+    assert.ok(cliReport.skippedFiles.some((s) => s.reason === 'symlink'));
+
+    // 2) Hook Read through symlinked parent directory must refuse to read outside file and report incomplete
+    const hookPayload = JSON.stringify({
+      hook_event_name: 'PreToolUse',
+      tool_name: 'Read',
+      cwd: repoDir,
+      tool_input: { file_path: 'linked-dir/secret.env' }
+    });
+    const hookRes = runBin(['--claude-hook'], { cwd: repoDir, input: hookPayload });
+    assert.equal(hookRes.status, 0);
+    assert.ok(
+      hookRes.stderr.includes('symlink') && hookRes.stderr.includes('[context-preflight incomplete]'),
+      `Expected symlink + incomplete notice in Hook Read, got: ${hookRes.stderr}`
+    );
+
+    // 3) Symlinked .context-preflight.json rejected in normal CLI (exit 3) and degraded safely in Hook (still exits 2 on secret)
+    fs.symlinkSync(outsideConfig, path.join(repoDir, '.context-preflight.json'));
+    fs.writeFileSync(path.join(repoDir, 'clean.txt'), 'hello\n', 'utf8');
+    const symCfgCliRes = runBin(['clean.txt'], { cwd: repoDir });
+    assert.equal(symCfgCliRes.status, 3, 'Symlinked .context-preflight.json must be rejected in CLI');
+
+    const symCfgHookRes = runBin(['--claude-hook'], {
+      cwd: repoDir,
+      input: JSON.stringify({
+        hook_event_name: 'UserPromptSubmit',
+        cwd: repoDir,
+        prompt: `KEY=${token}`
+      })
+    });
+    assert.equal(symCfgHookRes.status, 2, 'Hook must degrade safely on symlinked config and still block secret');
+    assert.ok(symCfgHookRes.stderr.includes('invalid_repo_config'));
+
+    // 4) Binary files count toward maxFiles and maxTotalBytes budgets and mark scan incomplete
+    fs.writeFileSync(
+      path.join(binDir, '.context-preflight.json'),
+      JSON.stringify({ maxFiles: 3, maxTotalBytes: 1024 * 1024 }),
+      'utf8'
+    );
+    const binBuf = Buffer.from([0x00, 0x01, 0x02, 0x03, 0x00, 0x04]);
+    for (let i = 0; i < 6; i++) {
+      fs.writeFileSync(path.join(binDir, `blob-${i}.bin`), binBuf);
+    }
+    const binFilesRes = runBin(['.', '--json'], { cwd: binDir });
+    assert.equal(binFilesRes.status, 0);
+    const binFilesReport = JSON.parse(binFilesRes.stdout);
+    assert.equal(binFilesReport.summary.incomplete, true);
+    assert.ok(
+      binFilesReport.skippedFiles.some((s) => s.reason === 'scan_budget_exceeded'),
+      'Expected binary files to trigger maxFiles scan_budget_exceeded'
+    );
+
+    // Also verify maxTotalBytes with binary files
+    fs.writeFileSync(
+      path.join(binDir, '.context-preflight.json'),
+      JSON.stringify({ maxFiles: 100, maxTotalBytes: 12 }),
+      'utf8'
+    );
+    const binBytesRes = runBin(['.', '--json'], { cwd: binDir });
+    assert.equal(binBytesRes.status, 0);
+    const binBytesReport = JSON.parse(binBytesRes.stdout);
+    assert.equal(binBytesReport.summary.incomplete, true);
+    assert.ok(
+      binBytesReport.skippedFiles.some((s) => s.reason === 'scan_budget_exceeded'),
+      'Expected binary files to trigger maxTotalBytes scan_budget_exceeded'
+    );
+  } finally {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(outerDir, { recursive: true, force: true });
+    fs.rmSync(binDir, { recursive: true, force: true });
+  }
 });

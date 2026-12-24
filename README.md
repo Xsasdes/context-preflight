@@ -58,7 +58,7 @@ context-preflight --clipboard
 # 2) Before letting a local AI agent read your repo: scan the current folder (in CI/scripts, always pass "." explicitly)
 context-preflight .
 
-# 3) Preview & update .claudeignore (shows exact managed comment block, writes atomically only after y; refuses symlink targets)
+# 3) Preview & update .claudeignore (shows exact managed comment block, verifies file hash before atomic write, omits sensitive filenames, and refuses symlink targets)
 context-preflight . --apply-ignore
 ```
 
@@ -100,7 +100,7 @@ Note: Unofficial local heuristic tool (not affiliated with Anthropic). Results m
 
 * **Deterministic built-in rules (`src/rules/`)**: Raw `stream-json` / SQL dumps, oversized or repetitive logs, known credential prefixes and high-entropy assignments, and unofficial endpoint or proxy overrides — broadly useful across AI coding workflows.
 * **Versioned community rulepack (`rulepacks/community-default.json`)**: Uses sliding-window multi-signal co-occurrence (`window-cluster`) instead of single-keyword matching. Each rule carries `lastObserved` and `status` (`active` / `needs-verification` / `deprecated`) so entries can be updated or retired over time. All community alerts should be evaluated in your own context.
-* **Transparent, bounded local execution**: Enforces hard caps on per-file read bytes, total scanned bytes, file count, stdin size, and hook timeouts. When any file is skipped (symlinks, permission errors, or size/budget limits), the report explicitly marks `incomplete` and lists `skippedFiles` rather than silently reporting a clean pass.
+* **Transparent, bounded local execution**: Enforces hard caps on per-file read bytes, total scanned bytes, file count (including binary files), stdin size, and hook timeouts (zero or out-of-range config values are never treated as unlimited). When any file is skipped (symlinks, symlinked parent directories, permission errors, or size/budget limits), the report explicitly marks `incomplete` and lists `skippedFiles` rather than silently reporting a clean pass. Filenames containing suspected credentials or control characters are redacted in reports and automatically omitted from `.claudeignore` suggestions.
 
 ### How It Complements Existing Tools
 
@@ -151,8 +151,8 @@ context-preflight . --no-ignore
 <summary><strong>Expand: Claude Code Hook Integration (Experimental) & Exit Codes</strong></summary>
 
 > **Status (Experimental):** `--claude-hook` is implemented against the Claude Code Hook JSON protocol and covered by local automated tests (with per-tool routing for `Read` / `Write` / `Edit` / `Bash` so deleting old secrets is not blocked), but has **not yet been widely validated on live Claude Code installations**.
-> - Automatically enables `--fail-open` with bounded read/timeout limits, making a best-effort attempt to exit `0` on parsing or runtime errors.
-> - In hook mode, repo configs and inline comments cannot disable built-in secret rules; when `Read` explicitly targets a file, the hook directly inspects the requested line range even if the file is listed in `.claudeignore`.
+> - Automatically enables `--fail-open` with bounded read/timeout limits, making a best-effort attempt to exit `0` on parsing or runtime errors. If content is skipped (e.g. oversized files, symlinks, outside-root targets, or invalid repo config), the hook writes an explicit `[context-preflight incomplete]` notice to `stderr` rather than passing silently.
+> - In hook mode, repo `.context-preflight.json` configs and inline comments cannot disable built-in secret rules, cannot override hook resource/timeout budgets, and a broken or invalid repo config/rulepack degrades to built-in rules rather than disabling the hook; when `Read` explicitly targets a workspace file (without symlinked ancestors), the hook directly inspects the requested line range even if the file is listed in `.claudeignore`.
 
 After installing globally (`npm install -g context-preflight`), add to your project's `.claude/settings.json`:
 

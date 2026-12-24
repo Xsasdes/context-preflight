@@ -4,7 +4,16 @@ export {
   computeExitCode,
   loadProjectConfig
 } from './core/engine.js';
-export { loadRulepackFile, compileRulepack, DEFAULT_RULEPACK_PATH } from './core/rulepack.js';
+export { loadRulepackFile, compileRulepack, DEFAULT_RULEPACK_PATH, isValidRuleId } from './core/rulepack.js';
+export {
+  DEFAULT_MAX_READ_BYTES,
+  DEFAULT_MAX_TOTAL_BYTES,
+  DEFAULT_MAX_FILES,
+  DEFAULT_MAX_STDIN_BYTES,
+  DEFAULT_HOOK_TIMEOUT_MS,
+  resolveBoundedLimit
+} from './core/limits.js';
+export { assertSafeFilePath, assertNoSymlinkAncestors } from './core/path-safety.js';
 export {
   loadIgnoreMatcher,
   assertSafeIgnoreTarget,
