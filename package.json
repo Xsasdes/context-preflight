@@ -8,7 +8,7 @@
     "node": ">=20.0.0"
   },
   "bin": {
-    "context-preflight": "./bin/context-preflight.js"
+    "context-preflight": "bin/context-preflight.js"
   },
   "exports": {
     ".": "./src/index.js"
