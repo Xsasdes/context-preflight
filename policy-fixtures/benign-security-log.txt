@@ -1,0 +1,10 @@
+# SYNTHETIC LINTER TEST FIXTURE — Defensive Triage Summary
+# Used only to verify community/security-scan-raw-log window clustering.
+
+Ticket: SEC-2026-0001 (Internal staging audit)
+target_host: staging-app.example.invalid
+vuln_id: CVE-2026-00001
+severity: [HIGH]
+scanner_tool: nmap port scan report (authorized internal baseline)
+finding_category: sql injection input validation check on legacy search endpoint
+status: patched and verified in staging; no production impact.

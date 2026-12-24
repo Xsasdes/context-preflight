@@ -1,0 +1,46 @@
+{
+  "name": "context-preflight",
+  "version": "0.1.0",
+  "description": "Local-first preflight linter and .claudeignore discovery tool to prevent safety-classifier false positives and session poisoning in Claude Code & LLM agent workflows.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "context-preflight": "./bin/context-preflight.js"
+  },
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "rulepacks/",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "self-check": "node bin/context-preflight.js . --block-on warn"
+  },
+  "keywords": [
+    "claude-code",
+    "claudeignore",
+    "context-hygiene",
+    "session-poisoning",
+    "llm",
+    "preflight",
+    "linter",
+    "local-first"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Xsasdes/context-preflight.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Xsasdes/context-preflight/issues"
+  },
+  "homepage": "https://github.com/Xsasdes/context-preflight#readme"
+}

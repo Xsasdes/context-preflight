@@ -1,0 +1,6 @@
+{"type":"system","session_id":"sess_synthetic_001","message":"SYNTHETIC LINTER TEST FIXTURE stream start"}
+{"type":"assistant","session_id":"sess_synthetic_001","message":{"role":"assistant","content":"Checking project layout"}}
+{"type":"tool_use","session_id":"sess_synthetic_001","tool_use":"list_files","parentUuid":"u-001"}
+{"type":"tool_result","session_id":"sess_synthetic_001","tool_result":"ok","parentUuid":"u-002"}
+{"type":"assistant","session_id":"sess_synthetic_001","message":{"role":"assistant","content":"Summary complete"}}
+{"type":"result","session_id":"sess_synthetic_001","message":"Synthetic session ended cleanly"}

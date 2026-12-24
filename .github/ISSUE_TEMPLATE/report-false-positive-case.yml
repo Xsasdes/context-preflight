@@ -1,0 +1,73 @@
+name: Report False-Positive / Session-Poisoning Case
+description: Submit a sanitized, no-code report of benign content that triggered an automated safety classifier or poisoned an agent session.
+title: "[Case]: "
+labels: ["rulepack-case", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for helping improve the community rulepack!
+        **SAFETY REMINDER:** Never paste real API keys, private credentials, customer data, or genuinely harmful/exploit payloads. Describe only sanitized structural signals and benign framing.
+
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Surface
+      description: Where did the false-positive interruption or session poisoning occur?
+      options:
+        - claude-code
+        - claude-web
+        - api
+        - other
+    validations:
+      required: true
+
+  - type: input
+    id: observed_date
+    attributes:
+      label: Observed Month / Date
+      description: When did you observe this behavior? (e.g. 2026-12)
+      placeholder: "2026-12"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: content_type
+    attributes:
+      label: Content Form
+      options:
+        - Agent instruction file (CLAUDE.md / GEMINI.md / AGENTS.md / .cursorrules)
+        - Raw session transcript / stream-json / JSONL
+        - Database dump / SQL export
+        - Security scanner / defensive triage log
+        - Academic / biosafety reading notes
+        - Scraped external text / ticket log
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: sanitized_signals
+    attributes:
+      label: Sanitized Structural Signals
+      description: Summarize the benign file pattern or co-occurring terminology groups (NO secrets or hazardous payloads).
+      placeholder: "Example: A defensive staging ticket combined scanner tool names, CVE IDs, and [HIGH] markers within 15 lines."
+    validations:
+      required: true
+
+  - type: textarea
+    id: suggested_isolation
+    attributes:
+      label: Suggested Remediation / Isolation
+      description: How should users isolate or re-scope this context? (e.g. .claudeignore pattern or boundary clarification; never evasion/obfuscation advice)
+      placeholder: "Isolate raw triage exports via .claudeignore and share only a short summary."
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: compliance_confirm
+    attributes:
+      label: Hygiene Confirmation
+      options:
+        - label: I confirm this report contains no real credentials, personal data, or genuinely harmful payloads.
+          required: true

@@ -1,0 +1,18 @@
+# Secrets & credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+credentials.json
+secrets.*
+
+# Heavy build & runtime noise
+node_modules/
+dist/
+build/
+.cache/
+*.log
+!policy-fixtures/*.log
+.DS_Store

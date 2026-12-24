@@ -1,0 +1,32 @@
+name: Flag Stale or Outdated Rule
+description: Report a community rulepack rule that no longer reflects current provider behavior and should be marked needs-verification or deprecated.
+title: "[Stale Rule]: "
+labels: ["rulepack-maintenance"]
+body:
+  - type: input
+    id: rule_id
+    attributes:
+      label: Rule ID
+      description: Exact rule ID from rulepacks/community-default.json
+      placeholder: "community/example-rule-id"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: recommended_status
+    attributes:
+      label: Recommended Status
+      options:
+        - needs-verification
+        - deprecated
+        - tune-threshold
+    validations:
+      required: true
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Observation / Context
+      description: Explain why this rule is noisy or outdated (include surface and approximate date).
+    validations:
+      required: true
