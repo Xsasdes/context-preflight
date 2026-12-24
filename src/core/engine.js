@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { BUILTIN_RULES } from '../rules/index.js';
+import { redactSensitiveText } from './redact.js';
 import {
   DEFAULT_RULEPACK_PATH,
   RULEPACK_SCHEMA,
@@ -127,6 +128,8 @@ export function scanDocuments(documents, options = {}) {
 
         findings.push({
           ...item,
+          message: item.message ? redactSensitiveText(item.message) : item.message,
+          snippet: item.snippet ? redactSensitiveText(item.snippet) : item.snippet,
           severity,
           file: doc.displayPath,
           sourceType: doc.sourceType

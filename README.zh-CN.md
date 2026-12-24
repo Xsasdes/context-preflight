@@ -21,23 +21,40 @@
 
 ## 快速上手
 
-需要 **Node.js >= 20**（纯 ESM，零第三方依赖）。
+需要 **Node.js >= 20**（纯 ESM，零第三方依赖，无需构建）。
+
+### 从源码运行 / 本地离线安装（立即可用）
+
+```bash
+git clone https://github.com/Xsasdes/context-preflight.git
+cd context-preflight
+
+# 直接通过 Node 运行
+node bin/context-preflight.js .
+
+# 或从本地源码目录全局安装，随时离线使用 `context-preflight` 命令与 Hook
+npm install -g .
+```
+
+> **说明**：`context-preflight` 尚未发布至 npm 公共注册表，因此首页默认给出源码运行与本地全局安装（`npm install -g .`）方式；待后续发布 npm 后，也可直接使用 `npx context-preflight` / `npm install -g context-preflight`。
+
+### 常用命令
 
 ```bash
 # 扫描当前工作区（默认尊重 .gitignore / .claudeignore / .context-preflightignore）
-npx context-preflight .
+context-preflight .
 
 # 打印去重后的 .claudeignore 隔离建议（不修改任何文件）
-npx context-preflight . --suggest-ignore
+context-preflight . --suggest-ignore
 
 # 预览受控注释块并在确认后写入 .claudeignore（可同步更新 .geminiignore）
-npx context-preflight . --apply-ignore --sync-geminiignore
+context-preflight . --apply-ignore --sync-geminiignore
 
 # 扫描 Git 暂存区新增行（适合 pre-commit）
-npx context-preflight --staged
+context-preflight --staged
 
 # 静默检查剪贴板或管道草稿（放行时静默无输出）
-pbpaste | npx context-preflight --stdin --quiet
+pbpaste | context-preflight --stdin --quiet
 ```
 
 ## 真实终端输出示例（合成脱敏夹具）
@@ -92,10 +109,10 @@ Note: Unofficial local heuristic tool (not affiliated with Anthropic). Helps pre
 
 ## Claude Code Hook 开箱即用挂载（原生退出码 + Fail-Open）
 
-推荐先全局安装，以确保 `UserPromptSubmit` / `PreToolUse` Hook 零延迟且 100% 纯本地离线运行（不触发 `npx` 联网检查或确认提示）：
+推荐先从本地源码目录全局安装，以确保 `UserPromptSubmit` / `PreToolUse` Hook 零延迟且 100% 纯本地离线运行：
 
 ```bash
-npm install -g context-preflight
+npm install -g .
 ```
 
 随后在项目的 `.claude/settings.json` 中挂载 `context-preflight --claude-hook`，即可在提交提示词与读写文件前自动预检：

@@ -21,23 +21,40 @@ In long-running Claude Code and LLM agent sessions, a single noisy or overly sen
 
 ## Quick Start
 
-Requires **Node.js >= 20** (pure ESM, zero third-party dependencies).
+Requires **Node.js >= 20** (pure ESM, zero third-party dependencies, no build step).
+
+### Run from Source / Local Install (Available Now)
+
+```bash
+git clone https://github.com/Xsasdes/context-preflight.git
+cd context-preflight
+
+# Run directly from source
+node bin/context-preflight.js .
+
+# Or install globally from this local checkout so `context-preflight` works anywhere offline
+npm install -g .
+```
+
+> **Note:** `context-preflight` is not yet published to the public npm registry. Until it is published, install from a local checkout (`npm install -g .`) or invoke `node bin/context-preflight.js` directly.
+
+### Common Commands
 
 ```bash
 # Scan the current workspace (respects .gitignore, .claudeignore, .context-preflightignore)
-npx context-preflight .
+context-preflight .
 
 # Print deduplicated .claudeignore suggestions without modifying any file
-npx context-preflight . --suggest-ignore
+context-preflight . --suggest-ignore
 
 # Preview and apply a managed .claudeignore block (and optionally sync .geminiignore)
-npx context-preflight . --apply-ignore --sync-geminiignore
+context-preflight . --apply-ignore --sync-geminiignore
 
 # Pre-commit check on staged git diff
-npx context-preflight --staged
+context-preflight --staged
 
 # Check clipboard or piped draft text silently on pass
-pbpaste | npx context-preflight --stdin --quiet
+pbpaste | context-preflight --stdin --quiet
 ```
 
 ## Real CLI Output (Synthetic Fixtures)
@@ -92,10 +109,10 @@ Note: Unofficial local heuristic tool (not affiliated with Anthropic). Helps pre
 
 ## Claude Code Hook Integration (Native Exit Codes + Fail-Open)
 
-Install globally for zero-latency, 100% offline `UserPromptSubmit` / `PreToolUse` hooks without `npx` network checks or confirmation prompts:
+Install globally from your local checkout for zero-latency, 100% offline `UserPromptSubmit` / `PreToolUse` hooks:
 
 ```bash
-npm install -g context-preflight
+npm install -g .
 ```
 
 Then add `context-preflight --claude-hook` to your project's `.claude/settings.json` to guard prompts and file reads automatically:

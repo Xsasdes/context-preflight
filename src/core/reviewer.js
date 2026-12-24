@@ -4,6 +4,8 @@
  *   { name: string, review(payload: ReviewPayload): Promise<ReviewResult> }
  */
 
+import { redactSensitiveText } from './redact.js';
+
 export function buildReviewPayload(findings, { maxItems = 10, maxSnippetChars = 140 } = {}) {
   // Never include deterministic secrets in any optional semantic review payload.
   const candidates = findings
@@ -15,7 +17,7 @@ export function buildReviewPayload(findings, { maxItems = 10, maxSnippetChars = 
       ruleId: f.ruleId,
       severity: f.severity,
       category: f.category,
-      redactedSnippet: String(f.snippet ?? '').slice(0, maxSnippetChars),
+      redactedSnippet: redactSensitiveText(String(f.snippet ?? '')).slice(0, maxSnippetChars),
       signalSummary: f.meta?.matchedGroups ?? []
     }));
 

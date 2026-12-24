@@ -150,3 +150,52 @@ test('buildReviewPayload excludes deterministic secrets and makes 0 network call
   assert.ok(payload.candidateCount >= 1);
   assert.ok(payload.candidates.every((c) => c.category !== 'secret'));
 });
+
+test('unified redaction masks secrets across non-secret findings, JSON report, and review preview', () => {
+  const syntheticKey = ['sk', 'ant', 'api03', '9X8y7Z6w5V4u3T2s1R0q9P8o'].join('-');
+  const highEntropy = ['k9M2pQ7xR4vL8nW3', 'zJ6bT1yF5cH0dG4s'].join('');
+  const fieldName = ['service', 'api', 'token'].join('_');
+
+  // 1) Single oversized line containing secrets triggers both secret rules and context/bloat-or-noisy-log
+  const longLeakyLine = `LOG_LINE ${syntheticKey} ${fieldName}=${highEntropy} ` + 'A'.repeat(1300);
+  const bloatDoc = createTextDocument('leaky-bloat.log', `${longLeakyLine}\n`, 'file');
+
+  // 2) Repetitive log lines containing a secret
+  const repeatedLines = Array.from(
+    { length: 26 },
+    (_, i) => `2026-12-24T12:00:${String(i).padStart(2, '0')}Z INFO req=${i} key=${syntheticKey}`
+  ).join('\n');
+  const repeatDoc = createTextDocument('leaky-repeat.log', `${repeatedLines}\n`, 'file');
+
+  // 3) Stream-json dump whose first line embeds a secret
+  const streamLines = Array.from(
+    { length: 5 },
+    (_, i) =>
+      `{"type":"assistant","session_id":"sess_${i}","message":"token ${syntheticKey} turn ${i}"}`
+  ).join('\n');
+  const streamDoc = createTextDocument('leaky-stream.jsonl', `${streamLines}\n`, 'file');
+
+  const report = scanDocuments([bloatDoc, repeatDoc, streamDoc]);
+  const payload = buildReviewPayload(report.findings);
+
+  const nonSecretFindings = report.findings.filter((f) => f.category !== 'secret');
+  assert.ok(
+    nonSecretFindings.some((f) => f.ruleId === 'context/bloat-or-noisy-log'),
+    'Expected context/bloat-or-noisy-log finding'
+  );
+  assert.ok(
+    nonSecretFindings.some((f) => f.ruleId === 'context/raw-stream-or-dump-payload'),
+    'Expected context/raw-stream-or-dump-payload finding'
+  );
+
+  const serializedReport = JSON.stringify(report);
+  const serializedPayload = JSON.stringify(payload);
+  assert.ok(!serializedReport.includes(syntheticKey), 'Raw known-prefix key leaked in JSON report');
+  assert.ok(!serializedReport.includes(highEntropy), 'Raw high-entropy token leaked in JSON report');
+  assert.ok(!serializedPayload.includes(syntheticKey), 'Raw known-prefix key leaked in review preview');
+  assert.ok(!serializedPayload.includes(highEntropy), 'Raw high-entropy token leaked in review preview');
+  assert.ok(
+    nonSecretFindings.every((f) => f.snippet.includes('***')),
+    'Non-secret findings on lines with secrets must display redacted masks'
+  );
+});
