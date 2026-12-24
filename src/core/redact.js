@@ -1,32 +1,42 @@
 /**
- * Redact sensitive values so raw credentials are never echoed to terminal, JSON, or review previews.
+ * Unified credential detection, redaction, and display sanitization core.
+ * Raw credentials and sensitive fragments are never preserved in terminal, JSON, hook, or preview output.
  */
 
-const KNOWN_SECRET_PLACEHOLDER_RE =
+export const KNOWN_SECRET_PLACEHOLDER_RE =
   /(example|dummy|placeholder|synthetic|your[_-]?key|changeme|xxxx+|000000|test[_-]?key)/i;
 
-const KNOWN_SECRET_PATTERNS = [
-  /\bsk-ant-(?:api\d{2}-)?[A-Za-z0-9_-]{20,}\b/g,
-  /\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{24,}\b/g,
-  /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g,
-  /\bgithub_pat_[A-Za-z0-9_]{24,}\b/g,
-  /\bAKIA[0-9A-Z]{16}\b/g,
-  /\bAIza[0-9A-Za-z_-]{35}\b/g,
-  /\bxox[baprs]-[0-9A-Za-z-]{16,}\b/g,
-  /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/g
+export const KNOWN_SECRET_PATTERNS = [
+  { name: 'Anthropic API Key', kind: 'secret', regex: /\bsk-ant-(?:api\d{2}-)?[A-Za-z0-9_-]{20,}\b/g },
+  { name: 'OpenAI API Key', kind: 'secret', regex: /\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{24,}\b/g },
+  { name: 'GitHub Token', kind: 'secret', regex: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/g },
+  { name: 'GitHub Fine-Grained PAT', kind: 'secret', regex: /\bgithub_pat_[A-Za-z0-9_]{24,}\b/g },
+  { name: 'AWS Access Key ID', kind: 'secret', regex: /\bAKIA[0-9A-Z]{16}\b/g },
+  { name: 'Google API Key', kind: 'secret', regex: /\bAIza[0-9A-Za-z_-]{35}\b/g },
+  { name: 'Slack Token', kind: 'secret', regex: /\bxox[baprs]-[0-9A-Za-z-]{16,}\b/g },
+  {
+    name: 'Private Key Header',
+    kind: 'private-key',
+    isPrivateKey: true,
+    regex: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/g
+  }
 ];
 
-const URL_CREDENTIAL_RE = /\b(https?:\/\/)([^:\s'"/@]+:[^@\s'"/]+)@/gi;
+const URL_CANDIDATE_RE = /(https?:\/\/)([^\s'"<>`]+)/gi;
 
 const HIGH_ENTROPY_ASSIGNMENT_RE =
-  /\b([A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|password|passwd|auth[_-]?key|access[_-]?key)[A-Za-z0-9_.-]*)\s*[:=]\s*['"]?([A-Za-z0-9+/=_-]{24,128})['"]?/gi;
+  /(?:['"]([A-Za-z0-9_.-]{0,40}(?:api[_-]?key|secret|token|password|passwd|auth[_-]?key|access[_-]?key)[A-Za-z0-9_.-]{0,40})['"]|\b([A-Za-z0-9_.-]{0,40}(?:api[_-]?key|secret|token|password|passwd|auth[_-]?key|access[_-]?key)[A-Za-z0-9_.-]{0,40}))\s*[:=]\s*['"]?([A-Za-z0-9+/=_-]{24,128})['"]?/gi;
 
-const HIGH_ENTROPY_PLACEHOLDER_RE =
+export const HIGH_ENTROPY_PLACEHOLDER_RE =
   /(example|dummy|placeholder|synthetic|changeme|your[_-]?|xxxx+|000000|abcdef)/i;
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const PURE_HEX_RE = /^[0-9a-f]{32,64}$/i;
+export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const PURE_HEX_RE = /^[0-9a-f]{32,64}$/i;
 
-function computeShannonEntropy(str) {
+const ANSI_CSI_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
+const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const CONTROL_CHARS_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g;
+
+export function computeShannonEntropy(str) {
   const counts = new Map();
   for (const ch of str) {
     counts.set(ch, (counts.get(ch) ?? 0) + 1);
@@ -39,50 +49,111 @@ function computeShannonEntropy(str) {
   return entropy;
 }
 
-export function redactValue(raw) {
-  if (!raw || typeof raw !== 'string') return '***';
-  if (raw.includes('PRIVATE KEY')) {
-    return '[REDACTED_PRIVATE_KEY_HEADER]';
-  }
-  if (raw.length <= 8) {
-    return '***';
-  }
-  const head = raw.slice(0, 4);
-  const tail = raw.slice(-2);
-  return `${head}***${tail}`;
+export function stripControlChars(text) {
+  return String(text ?? '')
+    .replace(ANSI_CSI_RE, '')
+    .replace(ANSI_OSC_RE, '')
+    .replace(CONTROL_CHARS_RE, '');
 }
 
-export function findSensitiveSpans(text) {
+export function redactValue(raw, kind = 'secret') {
+  if (kind === 'private-key' || (typeof raw === 'string' && raw.includes('PRIVATE KEY'))) {
+    return '[REDACTED_PRIVATE_KEY]';
+  }
+  if (kind === 'url-credentials') {
+    return '[REDACTED_CREDENTIALS]';
+  }
+  return '[REDACTED]';
+}
+
+export function findKnownSecretMatches(text) {
   const input = String(text ?? '');
   if (!input) return [];
 
-  const spans = [];
-
-  for (const regex of KNOWN_SECRET_PATTERNS) {
-    regex.lastIndex = 0;
+  const matches = [];
+  for (const spec of KNOWN_SECRET_PATTERNS) {
+    spec.regex.lastIndex = 0;
     let match;
-    while ((match = regex.exec(input)) !== null) {
+    while ((match = spec.regex.exec(input)) !== null) {
       const raw = match[0];
-      if (!raw.includes('PRIVATE KEY') && KNOWN_SECRET_PLACEHOLDER_RE.test(raw)) {
+      if (!spec.isPrivateKey && KNOWN_SECRET_PLACEHOLDER_RE.test(raw)) {
         continue;
       }
-      spans.push({ start: match.index, end: match.index + raw.length, raw });
+      matches.push({
+        start: match.index,
+        end: match.index + raw.length,
+        raw,
+        name: spec.name,
+        kind: spec.kind
+      });
+    }
+  }
+  return matches;
+}
+
+export function findUrlCredentialMatches(text) {
+  const input = String(text ?? '');
+  if (!input || !input.includes('://')) return [];
+
+  const matches = [];
+  URL_CANDIDATE_RE.lastIndex = 0;
+  let match;
+  while ((match = URL_CANDIDATE_RE.exec(input)) !== null) {
+    const fullCandidate = match[0];
+    const scheme = match[1];
+    const rest = match[2];
+    const schemeEnd = match.index + scheme.length;
+
+    // Authority ends at the first /, ?, or #
+    const authEndOffset = rest.search(/[/?#]/);
+    const rawAuthority = authEndOffset === -1 ? rest : rest.slice(0, authEndOffset);
+    const cleanAuthority = rawAuthority.replace(/[),.;\]}]+$/, '');
+    const atIdx = cleanAuthority.lastIndexOf('@');
+    if (atIdx <= 0) continue;
+
+    const userinfo = cleanAuthority.slice(0, atIdx);
+    const hostPart = cleanAuthority.slice(atIdx + 1);
+    if (!userinfo || !hostPart) continue;
+
+    // Validate with URL parser first; fall back to authority structure if URL has trailing punctuation or non-standard port
+    const cleanUrl = fullCandidate.replace(/[),.;\]}]+$/, '');
+    let confirmed = false;
+    try {
+      const parsed = new URL(cleanUrl);
+      if (parsed.username || parsed.password) {
+        confirmed = true;
+      }
+    } catch {
+      // Fallback: non-empty userinfo before '@' and plausible host after '@'
+      if (/^[A-Za-z0-9._:[\]-]+$/.test(hostPart)) {
+        confirmed = true;
+      }
+    }
+
+    if (confirmed) {
+      matches.push({
+        start: schemeEnd,
+        end: schemeEnd + atIdx,
+        raw: userinfo,
+        kind: 'url-credentials',
+        url: cleanUrl
+      });
     }
   }
 
-  URL_CREDENTIAL_RE.lastIndex = 0;
-  let urlMatch;
-  while ((urlMatch = URL_CREDENTIAL_RE.exec(input)) !== null) {
-    const scheme = urlMatch[1];
-    const creds = urlMatch[2];
-    const start = urlMatch.index + scheme.length;
-    spans.push({ start, end: start + creds.length, raw: creds });
-  }
+  return matches;
+}
 
+export function findHighEntropyMatches(text) {
+  const input = String(text ?? '');
+  if (!input) return [];
+
+  const matches = [];
   HIGH_ENTROPY_ASSIGNMENT_RE.lastIndex = 0;
-  let assignMatch;
-  while ((assignMatch = HIGH_ENTROPY_ASSIGNMENT_RE.exec(input)) !== null) {
-    const candidate = assignMatch[2];
+  let match;
+  while ((match = HIGH_ENTROPY_ASSIGNMENT_RE.exec(input)) !== null) {
+    const keyName = match[1] ?? match[2];
+    const candidate = match[3];
     if (
       HIGH_ENTROPY_PLACEHOLDER_RE.test(candidate) ||
       UUID_RE.test(candidate) ||
@@ -93,16 +164,39 @@ export function findSensitiveSpans(text) {
     if (!/[A-Za-z]/.test(candidate) || !/\d/.test(candidate)) {
       continue;
     }
-    if (computeShannonEntropy(candidate) < 3.85) {
+    const entropy = computeShannonEntropy(candidate);
+    if (entropy < 3.85) {
       continue;
     }
-    const start = input.indexOf(candidate, assignMatch.index);
-    if (start !== -1) {
-      spans.push({ start, end: start + candidate.length, raw: candidate });
+    const relOffset = match[0].lastIndexOf(candidate);
+    if (relOffset !== -1) {
+      const start = match.index + relOffset;
+      matches.push({
+        start,
+        end: start + candidate.length,
+        raw: candidate,
+        keyName,
+        entropy,
+        kind: 'secret'
+      });
     }
   }
 
-  return spans;
+  return matches;
+}
+
+export function findSensitiveSpans(text) {
+  const input = String(text ?? '');
+  if (!input) return [];
+  return [
+    ...findKnownSecretMatches(input),
+    ...findUrlCredentialMatches(input),
+    ...findHighEntropyMatches(input)
+  ];
+}
+
+export function hasSensitiveContent(text) {
+  return findSensitiveSpans(text).length > 0;
 }
 
 function mergeSpans(spans, maxEnd) {
@@ -110,7 +204,8 @@ function mergeSpans(spans, maxEnd) {
     .map((span) => ({
       start: Math.max(0, span.start),
       end: Math.min(maxEnd, span.end),
-      raw: span.raw
+      raw: span.raw,
+      kind: span.kind ?? 'secret'
     }))
     .filter((span) => span.end > span.start)
     .sort((a, b) => a.start - b.start || b.end - a.end);
@@ -126,6 +221,13 @@ function mergeSpans(spans, maxEnd) {
         prev.end = curr.end;
         prev.raw = undefined;
       }
+      if (curr.kind === 'private-key' || prev.kind === 'private-key') {
+        prev.kind = 'private-key';
+      } else if (curr.kind === 'url-credentials' && prev.kind === 'url-credentials') {
+        prev.kind = 'url-credentials';
+      } else {
+        prev.kind = 'secret';
+      }
     } else {
       merged.push(curr);
     }
@@ -133,27 +235,39 @@ function mergeSpans(spans, maxEnd) {
   return merged;
 }
 
-export function redactSensitiveText(text, extraSpans = []) {
+export function redactText(text, extraSpans = []) {
   let out = String(text ?? '');
   if (!out) return out;
 
   const combined = [...findSensitiveSpans(out), ...extraSpans];
-  if (combined.length === 0) return out;
+  if (combined.length > 0) {
+    const merged = mergeSpans(combined, out.length);
+    for (let i = merged.length - 1; i >= 0; i--) {
+      const span = merged[i];
+      const original = span.raw ?? out.slice(span.start, span.end);
+      out = out.slice(0, span.start) + redactValue(original, span.kind) + out.slice(span.end);
+    }
+  }
 
-  const merged = mergeSpans(combined, out.length);
-  for (let i = merged.length - 1; i >= 0; i--) {
-    const span = merged[i];
-    const original = span.raw ?? out.slice(span.start, span.end);
-    out = out.slice(0, span.start) + redactValue(original) + out.slice(span.end);
+  return stripControlChars(out);
+}
+
+export const redactSensitiveText = redactText;
+
+export function redactLine(line, extraSpans = [], maxLen = 140) {
+  let out = redactText(line, extraSpans);
+  out = out.replace(/[\r\n]+/g, ' ').trim();
+  if (maxLen > 0 && out.length > maxLen) {
+    return out.slice(0, Math.max(0, maxLen - 3)) + '...';
   }
   return out;
 }
 
-export function redactLine(line, spans = [], maxLen = 140) {
-  let out = redactSensitiveText(line, spans);
-  out = out.replace(/\r/g, '').trim();
-  if (out.length > maxLen) {
-    return out.slice(0, maxLen - 3) + '...';
+export function sanitizeDisplayText(text, maxLen = 200) {
+  let out = redactText(String(text ?? ''));
+  out = out.replace(/[\r\n]+/g, ' ').trim();
+  if (maxLen > 0 && out.length > maxLen) {
+    return out.slice(0, Math.max(0, maxLen - 3)) + '...';
   }
   return out;
 }

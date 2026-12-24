@@ -4,22 +4,40 @@
  *   { name: string, review(payload: ReviewPayload): Promise<ReviewResult> }
  */
 
-import { redactSensitiveText } from './redact.js';
+import { hasSensitiveContent, sanitizeDisplayText } from './redact.js';
 
 export function buildReviewPayload(findings, { maxItems = 10, maxSnippetChars = 140 } = {}) {
-  // Never include deterministic secrets in any optional semantic review payload.
+  // Collect all (file, line) pairs that contain a deterministic secret finding
+  const secretLocations = new Set();
+  for (const f of findings) {
+    if (f.category === 'secret' || f.containsSecretOnLine) {
+      secretLocations.add(`${f.file}::${f.line}`);
+    }
+  }
+
+  const isExcluded = (f) =>
+    f.category === 'secret' ||
+    f.containsSecretOnLine === true ||
+    secretLocations.has(`${f.file}::${f.line}`);
+
+  const excludedCount = findings.filter(isExcluded).length;
+
   const candidates = findings
-    .filter((f) => f.category !== 'secret')
+    .filter((f) => !isExcluded(f))
     .slice(0, maxItems)
-    .map((f) => ({
-      file: f.file,
-      line: f.line,
-      ruleId: f.ruleId,
-      severity: f.severity,
-      category: f.category,
-      redactedSnippet: redactSensitiveText(String(f.snippet ?? '')).slice(0, maxSnippetChars),
-      signalSummary: f.meta?.matchedGroups ?? []
-    }));
+    .map((f) => {
+      const sanitized = sanitizeDisplayText(String(f.snippet ?? ''), maxSnippetChars);
+      const safeSnippet = hasSensitiveContent(sanitized) ? '[REDACTED]' : sanitized;
+      return {
+        file: sanitizeDisplayText(f.file, 200),
+        line: f.line,
+        ruleId: f.ruleId,
+        severity: f.severity,
+        category: f.category,
+        redactedSnippet: safeSnippet,
+        signalSummary: f.meta?.matchedGroups ?? []
+      };
+    });
 
   const serialized = JSON.stringify(candidates);
   const estimatedTokens = Math.ceil(serialized.length / 4);
@@ -27,7 +45,7 @@ export function buildReviewPayload(findings, { maxItems = 10, maxSnippetChars = 
   return {
     schemaVersion: 'context-preflight-review-payload/v1',
     networkCallsMade: 0,
-    secretsExcluded: findings.filter((f) => f.category === 'secret').length,
+    secretsExcluded: excludedCount,
     candidateCount: candidates.length,
     estimatedTokens,
     candidates

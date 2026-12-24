@@ -25,7 +25,7 @@ test('secret/known-prefix detects synthetic key, exits 2, and redacts raw secret
   assert.ok(hit, 'Expected secret/known-prefix finding');
   assert.equal(hit.severity, 'error');
   assert.ok(!hit.snippet.includes(syntheticKey), 'Raw secret must never appear in snippet');
-  assert.ok(hit.snippet.includes('***'), 'Redacted snippet should contain mask');
+  assert.ok(hit.snippet.includes('[REDACTED]'), 'Redacted snippet should contain [REDACTED]');
 });
 
 test('secret rules ignore placeholders, UUIDs, and low-entropy strings, but catch high-entropy assignments', () => {
@@ -195,7 +195,7 @@ test('unified redaction masks secrets across non-secret findings, JSON report, a
   assert.ok(!serializedPayload.includes(syntheticKey), 'Raw known-prefix key leaked in review preview');
   assert.ok(!serializedPayload.includes(highEntropy), 'Raw high-entropy token leaked in review preview');
   assert.ok(
-    nonSecretFindings.every((f) => f.snippet.includes('***')),
+    nonSecretFindings.every((f) => f.snippet.includes('[REDACTED')),
     'Non-secret findings on lines with secrets must display redacted masks'
   );
 });

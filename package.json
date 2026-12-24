@@ -1,7 +1,7 @@
 {
   "name": "context-preflight",
   "version": "0.1.0",
-  "description": "Local-first preflight linter and .claudeignore discovery tool to prevent safety-classifier false positives and session poisoning in Claude Code & LLM agent workflows.",
+  "description": "Local CLI for detecting potential credential leaks, oversized logs, and unrelated files before sharing context with AI coding assistants.",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -29,10 +29,10 @@
     "claude-code",
     "claudeignore",
     "context-hygiene",
-    "session-poisoning",
     "llm",
     "preflight",
     "linter",
+    "secret-scanning",
     "local-first"
   ],
   "repository": {

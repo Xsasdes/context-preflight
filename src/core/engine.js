@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { BUILTIN_RULES } from '../rules/index.js';
-import { redactSensitiveText } from './redact.js';
+import { normalizeSafeIgnorePattern } from './ignore.js';
+import { sanitizeDisplayText } from './redact.js';
 import {
   DEFAULT_RULEPACK_PATH,
   RULEPACK_SCHEMA,
@@ -60,6 +61,19 @@ function isDisabled(disabledByLine, line, ruleId) {
   return spec.all || spec.ids.has(ruleId);
 }
 
+function resolveRepoRulepackPath(rootDir, packPath) {
+  if (!rootDir) {
+    throw new Error('Cannot resolve repository rulepack without rootDir.');
+  }
+  const realRoot = fs.realpathSync(rootDir);
+  const candidate = path.resolve(rootDir, packPath);
+  const realPack = fs.realpathSync(candidate);
+  if (realPack !== realRoot && !realPack.startsWith(realRoot + path.sep)) {
+    throw new Error('Refusing to load repository rulepack outside repository root.');
+  }
+  return realPack;
+}
+
 /**
  * Exit code convention (Claude Code Hook native semantics):
  *   0 = pass (no warn/block findings)
@@ -79,35 +93,48 @@ export function computeExitCode(findings, blockOn = 'error') {
   return 0;
 }
 
-export function scanDocuments(documents, options = {}) {
+export function createScanSession(options = {}) {
   const {
     config = {},
     extraPacks = [],
     includeDeprecated = false,
-    blockOn = 'error'
+    blockOn = 'error',
+    enforceBuiltinSecrets = false,
+    rootDir = process.cwd()
   } = options;
 
   const loadedPacks = [];
   const defaultPack = loadRulepackFile(DEFAULT_RULEPACK_PATH);
-  loadedPacks.push(defaultPack);
+  loadedPacks.push({ pack: defaultPack, trustedSource: 'builtin' });
 
-  const packPaths = [...(config.rulepacks ?? []), ...extraPacks];
-  for (const packPath of packPaths) {
-    loadedPacks.push(loadRulepackFile(path.resolve(packPath)));
+  for (const repoPackPath of config.rulepacks ?? []) {
+    const safePath = resolveRepoRulepackPath(rootDir, repoPackPath);
+    loadedPacks.push({ pack: loadRulepackFile(safePath), trustedSource: 'repo' });
   }
 
-  const rulepackRules = loadedPacks.flatMap((pack) =>
-    compileRulepack(pack, { includeDeprecated })
+  for (const explicitPackPath of extraPacks) {
+    loadedPacks.push({
+      pack: loadRulepackFile(path.resolve(explicitPackPath)),
+      trustedSource: 'explicit'
+    });
+  }
+
+  const rulepackRules = loadedPacks.flatMap(({ pack, trustedSource }) =>
+    compileRulepack(pack, { includeDeprecated, trustedSource })
   );
 
   const allRules = [...BUILTIN_RULES, ...rulepackRules];
   const ruleOverrides = config.rules ?? {};
   const findings = [];
+  const ignoreMap = new Map();
+  let documentsScanned = 0;
 
-  for (const doc of documents) {
+  function scanDocument(doc) {
+    documentsScanned += 1;
     const isRulepackDefinition = doc.entries.some((e) => e.text.includes(RULEPACK_SCHEMA));
     const enrichedDoc = { ...doc, isRulepackDefinition };
     const disabledByLine = buildDisableMap(doc.entries);
+    const docFindings = [];
 
     for (const rule of allRules) {
       // Never run community rulepack heuristics against rulepack JSON definitions themselves
@@ -115,72 +142,151 @@ export function scanDocuments(documents, options = {}) {
         continue;
       }
 
+      const isBuiltin = rule.source === 'builtin';
+      const canEmitBuiltinSecret =
+        isBuiltin && (rule.category === 'secret' || rule.id === 'env/unofficial-endpoint-or-proxy');
       const override = ruleOverrides[rule.id];
-      if (override === 'off') continue;
+
+      if (override === 'off' && !(enforceBuiltinSecrets && canEmitBuiltinSecret)) {
+        continue;
+      }
 
       const rawFindings = rule.check(enrichedDoc, { config }) ?? [];
       for (const item of rawFindings) {
-        if (isDisabled(disabledByLine, item.line, item.ruleId)) continue;
-        const severity =
-          override && ['info', 'warn', 'error'].includes(override)
-            ? override
-            : item.severity;
+        const isEnforcedSecret =
+          enforceBuiltinSecrets && isBuiltin && item.category === 'secret';
 
-        findings.push({
+        // If rule was turned off in repo config, only allow enforced builtin secret findings through
+        if (override === 'off' && !isEnforcedSecret) {
+          continue;
+        }
+
+        // Inline disable directives cannot exempt builtin secret rules when enforceBuiltinSecrets is true
+        if (!isEnforcedSecret && isDisabled(disabledByLine, item.line, item.ruleId)) {
+          continue;
+        }
+
+        let severity = item.severity;
+        if (override && ['info', 'warn', 'error'].includes(override)) {
+          if (
+            !isEnforcedSecret ||
+            (SEVERITY_RANK[override] ?? 0) >= (SEVERITY_RANK[item.severity] ?? 0)
+          ) {
+            severity = override;
+          }
+        }
+
+        docFindings.push({
           ...item,
-          message: item.message ? redactSensitiveText(item.message) : item.message,
-          snippet: item.snippet ? redactSensitiveText(item.snippet) : item.snippet,
           severity,
-          file: doc.displayPath,
           sourceType: doc.sourceType
         });
       }
     }
+
+    // Collect all lines in this document that have a secret finding
+    const secretLines = new Set(
+      docFindings.filter((f) => f.category === 'secret').map((f) => f.line)
+    );
+
+    const safeFile = sanitizeDisplayText(doc.displayPath, 200);
+    const rawIgnoreCandidate =
+      doc.sourceType === 'file' && !doc.isOutsideRoot && doc.rawRelPath
+        ? normalizeSafeIgnorePattern(doc.rawRelPath)
+        : null;
+
+    for (const f of docFindings) {
+      const onSecretLine = secretLines.has(f.line);
+      const snippet =
+        onSecretLine && f.category !== 'secret'
+          ? '[REDACTED: line contains potential credential]'
+          : f.snippet
+            ? sanitizeDisplayText(f.snippet, 200)
+            : f.snippet;
+
+      const sanitizedFinding = {
+        ...f,
+        file: safeFile,
+        title: f.title ? sanitizeDisplayText(f.title, 200) : f.title,
+        message: f.message ? sanitizeDisplayText(f.message, 400) : f.message,
+        remediation: f.remediation ? sanitizeDisplayText(f.remediation, 300) : f.remediation,
+        snippet,
+        ...(onSecretLine ? { containsSecretOnLine: true } : {})
+      };
+
+      findings.push(sanitizedFinding);
+
+      if (f.suggestIgnore && rawIgnoreCandidate) {
+        const existing = ignoreMap.get(rawIgnoreCandidate) ?? new Set();
+        existing.add(f.ruleId);
+        ignoreMap.set(rawIgnoreCandidate, existing);
+      }
+    }
   }
 
-  findings.sort((a, b) => {
-    if (a.file !== b.file) return a.file.localeCompare(b.file);
-    if (a.line !== b.line) return a.line - b.line;
-    if (SEVERITY_RANK[b.severity] !== SEVERITY_RANK[a.severity]) {
-      return SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity];
+  function finalize({ skippedFiles = [], incomplete = false } = {}) {
+    findings.sort((a, b) => {
+      if (a.file !== b.file) return a.file.localeCompare(b.file);
+      if (a.line !== b.line) return a.line - b.line;
+      if (SEVERITY_RANK[b.severity] !== SEVERITY_RANK[a.severity]) {
+        return SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity];
+      }
+      return a.ruleId.localeCompare(b.ruleId);
+    });
+
+    const counts = { error: 0, warn: 0, info: 0 };
+    for (const f of findings) {
+      counts[f.severity] = (counts[f.severity] ?? 0) + 1;
     }
-    return a.ruleId.localeCompare(b.ruleId);
+
+    const ignoreSuggestions = [...ignoreMap.entries()]
+      .map(([pattern, reasons]) => ({ pattern, reasons: [...reasons].sort() }))
+      .sort((a, b) => a.pattern.localeCompare(b.pattern));
+
+    const exitCode = computeExitCode(findings, blockOn);
+    const isIncomplete = Boolean(incomplete || skippedFiles.length > 0);
+    const outcome =
+      exitCode === 2
+        ? 'block'
+        : exitCode === 1
+          ? 'warn'
+          : isIncomplete
+            ? 'incomplete'
+            : 'pass';
+
+    return {
+      schemaVersion: 'context-preflight-report/v1',
+      loadedRulepacks: loadedPacks.map(({ pack }) => ({
+        packId: pack.packId,
+        version: pack.version,
+        updatedAt: pack.updatedAt
+      })),
+      summary: {
+        documentsScanned,
+        totalFindings: findings.length,
+        counts,
+        blockOn,
+        exitCode,
+        incomplete: isIncomplete,
+        skippedCount: skippedFiles.length,
+        outcome
+      },
+      findings,
+      skippedFiles,
+      ignoreSuggestions
+    };
+  }
+
+  return { scanDocument, finalize };
+}
+
+export function scanDocuments(documents, options = {}) {
+  const session = createScanSession(options);
+  for (const doc of documents) {
+    session.scanDocument(doc);
+  }
+  return session.finalize({
+    skippedFiles: options.skippedFiles ?? [],
+    incomplete: options.incomplete ?? false
   });
-
-  const counts = { error: 0, warn: 0, info: 0 };
-  const ignoreMap = new Map();
-
-  for (const f of findings) {
-    counts[f.severity] = (counts[f.severity] ?? 0) + 1;
-    if (f.suggestIgnore && f.sourceType === 'file' && f.file && !f.file.startsWith('<')) {
-      const existing = ignoreMap.get(f.file) ?? new Set();
-      existing.add(f.ruleId);
-      ignoreMap.set(f.file, existing);
-    }
-  }
-
-  const ignoreSuggestions = [...ignoreMap.entries()]
-    .map(([pattern, reasons]) => ({ pattern, reasons: [...reasons].sort() }))
-    .sort((a, b) => a.pattern.localeCompare(b.pattern));
-
-  const exitCode = computeExitCode(findings, blockOn);
-
-  return {
-    schemaVersion: 'context-preflight-report/v1',
-    loadedRulepacks: loadedPacks.map((p) => ({
-      packId: p.packId,
-      version: p.version,
-      updatedAt: p.updatedAt
-    })),
-    summary: {
-      documentsScanned: documents.length,
-      totalFindings: findings.length,
-      counts,
-      blockOn,
-      exitCode,
-      outcome: exitCode === 2 ? 'block' : exitCode === 1 ? 'warn' : 'pass'
-    },
-    findings,
-    ignoreSuggestions
-  };
 }

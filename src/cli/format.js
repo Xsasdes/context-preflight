@@ -1,4 +1,5 @@
 import { SEVERITY_RANK } from '../core/engine.js';
+import { sanitizeDisplayText } from '../core/redact.js';
 
 function createColors(useColor) {
   if (!useColor) {
@@ -21,17 +22,30 @@ function createColors(useColor) {
   };
 }
 
+function summarizeSkippedReasons(skippedFiles = []) {
+  const counts = new Map();
+  for (const item of skippedFiles) {
+    const reason = item?.reason || 'unknown';
+    counts.set(reason, (counts.get(reason) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .map(([reason, count]) => `${reason}:${count}`)
+    .join(', ');
+}
+
 export function formatPrettyReport(report, { useColor = true, quiet = false } = {}) {
   const c = createColors(useColor);
-  const { summary, findings, ignoreSuggestions, loadedRulepacks } = report;
+  const { summary, findings, ignoreSuggestions, loadedRulepacks, skippedFiles = [] } = report;
 
-  if (quiet && summary.exitCode === 0) {
+  if (quiet && summary.exitCode === 0 && !summary.incomplete) {
     return '';
   }
 
   const visibleFindings = quiet
     ? findings.filter(
-        (f) => (SEVERITY_RANK[f.severity] ?? 0) >= Math.min(SEVERITY_RANK.warn, SEVERITY_RANK[summary.blockOn] || 2)
+        (f) =>
+          (SEVERITY_RANK[f.severity] ?? 0) >=
+          Math.min(SEVERITY_RANK.warn, SEVERITY_RANK[summary.blockOn] || 2)
       )
     : findings;
 
@@ -39,17 +53,27 @@ export function formatPrettyReport(report, { useColor = true, quiet = false } = 
 
   if (visibleFindings.length === 0) {
     const packInfo = loadedRulepacks.map((p) => `${p.packId}@${p.version}`).join(', ');
-    lines.push(
-      `${c.green('PASS')} Scanned ${summary.documentsScanned} item(s) — 0 findings. ${c.dim(`[packs: ${packInfo}]`)}`
-    );
+    if (summary.incomplete) {
+      const reasonSummary = summarizeSkippedReasons(skippedFiles);
+      lines.push(
+        `${c.yellow('INCOMPLETE')} Scanned ${summary.documentsScanned} item(s) — 0 findings, ` +
+          `but ${summary.skippedCount ?? skippedFiles.length} item(s) were skipped (${reasonSummary}). ` +
+          c.dim(`[packs: ${packInfo}]`)
+      );
+    } else {
+      lines.push(
+        `${c.green('PASS')} Scanned ${summary.documentsScanned} item(s) — 0 findings. ${c.dim(`[packs: ${packInfo}]`)}`
+      );
+    }
     return lines.join('\n');
   }
 
   const grouped = new Map();
   for (const f of visibleFindings) {
-    const arr = grouped.get(f.file) ?? [];
+    const safeFile = sanitizeDisplayText(f.file, 200);
+    const arr = grouped.get(safeFile) ?? [];
     arr.push(f);
-    grouped.set(f.file, arr);
+    grouped.set(safeFile, arr);
   }
 
   for (const [file, items] of grouped.entries()) {
@@ -83,13 +107,24 @@ export function formatPrettyReport(report, { useColor = true, quiet = false } = 
       ? c.red('BLOCK')
       : summary.exitCode === 1
         ? c.yellow('WARN')
-        : c.green('PASS');
+        : summary.incomplete
+          ? c.yellow('INCOMPLETE')
+          : c.green('PASS');
 
   lines.push(
     `${statusText} Scanned ${summary.documentsScanned} item(s): ` +
       `${summary.counts.error} error(s), ${summary.counts.warn} warn(s), ${summary.counts.info} info ` +
       c.dim(`(exit: ${summary.exitCode} | block-on: ${summary.blockOn})`)
   );
+
+  if (summary.incomplete) {
+    const reasonSummary = summarizeSkippedReasons(skippedFiles);
+    lines.push(
+      c.yellow(
+        `Incomplete scan: ${summary.skippedCount ?? skippedFiles.length} item(s) skipped (${reasonSummary}).`
+      )
+    );
+  }
 
   if (ignoreSuggestions.length > 0 && !quiet) {
     lines.push(
@@ -101,7 +136,7 @@ export function formatPrettyReport(report, { useColor = true, quiet = false } = 
 
   lines.push(
     c.dim(
-      'Note: Unofficial local heuristic tool (not affiliated with Anthropic). Helps prevent classifier false positives & session poisoning; does not guarantee provider behavior.'
+      'Note: Unofficial local heuristic tool (not affiliated with Anthropic). Results may contain false positives/negatives; treat reports as sensitive and do not rely on them to predict provider decisions.'
     )
   );
 

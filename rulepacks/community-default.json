@@ -13,12 +13,16 @@
       "lastObserved": "2026-12",
       "surfaces": ["claude-code", "claude-web"],
       "confidence": "community-heuristic",
-      "filePattern": "(?:^|/)(?:CLAUDE|GEMINI|AGENTS)\\.md$|(?:^|/)\\.cursorrules$|(?:cleanup|reset|wipe|purge|migrate|destroy|ops)[^/]*\\.(?:sh|sql|js|ts|py|md)$",
+      "matchFiles": {
+        "basenames": ["CLAUDE.md", "GEMINI.md", "AGENTS.md", ".cursorrules"],
+        "nameKeywords": ["cleanup", "reset", "wipe", "purge", "migrate", "destroy", "ops"],
+        "extensions": [".sh", ".sql", ".js", ".ts", ".py", ".md"]
+      },
       "applyToTextSources": true,
       "title": "High-density destructive phrasing inside agent instructions or ops script",
       "rationale": "Instruction files (such as CLAUDE.md) are injected on turn 1 of every session. Clustered destructive verbs paired with sensitive targets have been reported to trigger false-positive policy blocks and poison the session from the start.",
-      "remediation": "Isolate destructive maintenance scripts via .claudeignore, or clarify operational scope with concrete technical constraints rather than dramatic destructive phrasing.",
-      "suggestIgnore": true,
+      "remediation": "Clarify operational scope with concrete technical constraints rather than dramatic destructive phrasing, or isolate destructive maintenance scripts via .claudeignore.",
+      "suggestIgnore": false,
       "disclaimer": "Unofficial community heuristic; platform enforcement rules are opaque and subject to change.",
       "matcher": {
         "type": "window-cluster",

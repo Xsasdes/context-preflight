@@ -48,17 +48,17 @@ test('buildIgnoreUpdatePreview and writeIgnoreUpdate are idempotent across repea
       { pattern: 'dumps/session.jsonl', reasons: ['context/raw-stream-or-dump-payload'] }
     ];
 
-    const first = buildIgnoreUpdatePreview(target, suggestions);
+    const first = buildIgnoreUpdatePreview(dir, target, suggestions);
     assert.equal(first.toAdd.length, 2);
     assert.equal(first.alreadyPresent.length, 0);
     writeIgnoreUpdate(first);
 
     const contentAfterFirst = fs.readFileSync(target, 'utf8');
     assert.ok(contentAfterFirst.includes('# >>> context-preflight managed block >>>'));
-    assert.ok(contentAfterFirst.includes('logs/raw.log'));
-    assert.ok(contentAfterFirst.includes('dumps/session.jsonl'));
+    assert.ok(contentAfterFirst.includes('/logs/raw.log'));
+    assert.ok(contentAfterFirst.includes('/dumps/session.jsonl'));
 
-    const second = buildIgnoreUpdatePreview(target, suggestions);
+    const second = buildIgnoreUpdatePreview(dir, target, suggestions);
     assert.equal(second.toAdd.length, 0);
     assert.equal(second.alreadyPresent.length, 2);
     writeIgnoreUpdate(second);

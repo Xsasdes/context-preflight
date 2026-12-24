@@ -3,15 +3,18 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { loadProjectConfig, scanDocuments } from '../core/engine.js';
+import { createScanSession, loadProjectConfig, scanDocuments } from '../core/engine.js';
 import { buildIgnoreUpdatePreview, writeIgnoreUpdate } from '../core/ignore.js';
+import { sanitizeDisplayText } from '../core/redact.js';
 import { buildReviewPayload } from '../core/reviewer.js';
 import {
-  collectFileDocuments,
+  DEFAULT_HOOK_TIMEOUT_MS,
+  DEFAULT_MAX_STDIN_BYTES,
   collectGitDiffDocuments,
   readClipboardDocument,
   readStdinDocument,
-  readStdinRaw
+  readStdinRaw,
+  walkFilesAndScan
 } from './sources.js';
 import { formatHookFeedback, parseClaudeHookPayload } from './hook.js';
 import { formatPrettyReport, formatSuggestIgnore } from './format.js';
@@ -27,9 +30,8 @@ function getVersion() {
   }
 }
 
-export const HELP_TEXT = `context-preflight — Local-first preflight linter & .claudeignore discovery tool
-Prevent safety-classifier false positives & session poisoning in Claude Code and LLM workflows.
-Unofficial community tool (not affiliated with Anthropic). 100% local in Stage 1.
+export const HELP_TEXT = `context-preflight — Local CLI for detecting potential credential leaks, oversized logs, and unrelated files before sharing context with AI coding assistants.
+Unofficial community tool (not affiliated with Anthropic). Runs locally with zero network calls in Stage 1.
 
 USAGE
   context-preflight [paths...] [options]
@@ -38,15 +40,15 @@ INPUT SOURCES
   [paths...]               Scan files or directories (defaults to current directory ".")
   --staged                 Scan added lines in git staged diff (pre-commit friendly)
   --diff <ref>             Scan added lines against a git ref (e.g. HEAD~1)
-  --stdin                  Read draft text from standard input (auto-detected when piped)
+  --stdin                  Read draft text from standard input (explicit --stdin or "-" required)
   --clipboard              Read draft text from system clipboard
-  --claude-hook            Claude Code Hook mode (UserPromptSubmit / PreToolUse JSON on stdin; auto --fail-open)
+  --claude-hook            Experimental Claude Code Hook mode (UserPromptSubmit / PreToolUse JSON on stdin; auto --fail-open)
 
 TRANSPARENT OUTPUT & ISOLATION
   --json                   Output machine-readable JSON report
   -q, --quiet              Silent pass on exit 0; print only actionable warnings/blocks
   --block-on <level>       Exit code 2 threshold: error (default), warn, info, none
-  --fail-open              On CLI/runtime errors, warn on stderr and exit 0 (never freeze sessions)
+  --fail-open              On CLI/runtime errors, warn on stderr and exit 0 (best-effort fail-open with bounded limits/timeouts)
   --suggest-ignore         Print deduplicated .claudeignore suggestions without editing files
   --apply-ignore           Preview exact .claudeignore changes and write only after confirmation
   --sync-geminiignore      With --apply-ignore, also preview & update .geminiignore
@@ -76,6 +78,13 @@ async function confirmPrompt(question) {
   } finally {
     rl.close();
   }
+}
+
+function formatSafeError(e) {
+  if (e && typeof e === 'object' && typeof e.code === 'string' && typeof e.path === 'string') {
+    return `Filesystem error (${e.code}) on ${sanitizeDisplayText(path.basename(e.path), 160)}.`;
+  }
+  return sanitizeDisplayText(e?.message || 'Unexpected error.', 300);
 }
 
 export async function runCli(argv, io = {}) {
@@ -115,7 +124,7 @@ export async function runCli(argv, io = {}) {
       }
     });
   } catch (e) {
-    err.write(`Error: ${e.message}\nRun "context-preflight --help" for usage.\n`);
+    err.write(`Error: ${sanitizeDisplayText(e.message, 200)}\nRun "context-preflight --help" for usage.\n`);
     return rawFailOpenHint ? 0 : 3;
   }
 
@@ -134,72 +143,139 @@ export async function runCli(argv, io = {}) {
 
   const blockOn = opts['block-on'];
   if (!['error', 'warn', 'info', 'none'].includes(blockOn)) {
-    err.write(`Error: Invalid --block-on value "${blockOn}". Expected error | warn | info | none.\n`);
+    err.write(`Error: Invalid --block-on value "${sanitizeDisplayText(blockOn, 40)}". Expected error | warn | info | none.\n`);
     return failOpen ? 0 : 3;
+  }
+
+  // Reject incompatible flag combinations with --claude-hook
+  if (opts['claude-hook']) {
+    const incompatible =
+      opts['apply-ignore'] ||
+      opts['suggest-ignore'] ||
+      opts['sync-geminiignore'] ||
+      opts['review-preview'] ||
+      opts.staged ||
+      Boolean(opts.diff) ||
+      opts.clipboard ||
+      opts.json;
+    if (incompatible) {
+      err.write(
+        '[context-preflight fail-open] Incompatible flags combined with --claude-hook; failing open.\n'
+      );
+      return 0;
+    }
   }
 
   try {
     const loadedCfg = loadProjectConfig(cwd, opts.config);
     const configData = loadedCfg.config;
-    let documents = [];
 
     if (opts['claude-hook']) {
-      const rawStdin = await readStdinRaw(io.stdin ?? process.stdin);
-      const hookParsed = parseClaudeHookPayload(rawStdin, cwd);
+      const hookTimeoutMs = io.hookTimeoutMs ?? configData.hookTimeoutMs ?? DEFAULT_HOOK_TIMEOUT_MS;
+      const stdinRes = await readStdinRaw(io.stdin ?? process.stdin, {
+        maxBytes: configData.maxStdinBytes ?? DEFAULT_MAX_STDIN_BYTES,
+        timeoutMs: hookTimeoutMs
+      });
+
+      if (stdinRes.timedOut) {
+        err.write('[context-preflight fail-open] Timed out reading hook stdin; failing open.\n');
+        return 0;
+      }
+      if (stdinRes.exceeded) {
+        err.write('[context-preflight fail-open] Hook stdin exceeded size limit; failing open.\n');
+        return 0;
+      }
+
+      const hookParsed = parseClaudeHookPayload(stdinRes.text, cwd, {
+        maxReadBytes: configData.maxReadBytes
+      });
       if (hookParsed.warning) {
         err.write(`[context-preflight fail-open] ${hookParsed.warning}\n`);
       }
-      documents = hookParsed.documents;
+      const documents = hookParsed.documents;
       if (documents.length === 0) return 0;
 
       const report = scanDocuments(documents, {
         config: configData,
         extraPacks: opts.pack ?? [],
         includeDeprecated: opts['include-deprecated'],
-        blockOn
+        blockOn,
+        enforceBuiltinSecrets: true,
+        rootDir: cwd
       });
 
-      if (opts.json) {
-        out.write(`${JSON.stringify(report, null, 2)}\n`);
-      } else {
-        const feedback = formatHookFeedback(report);
-        if (feedback) err.write(`${feedback}\n`);
-      }
+      const feedback = formatHookFeedback(report);
+      if (feedback) err.write(`${feedback}\n`);
       return report.summary.exitCode;
     }
 
-    const autoStdin =
-      !opts.staged &&
-      !opts.diff &&
-      !opts.clipboard &&
-      positionals.length === 0 &&
-      !opts.stdin &&
-      !process.stdin.isTTY &&
-      !io.disableAutoStdin;
+    const useStdin =
+      opts.stdin || (positionals.length === 1 && positionals[0] === '-');
 
-    if (opts.stdin || autoStdin) {
-      documents = await readStdinDocument(io.stdin ?? process.stdin);
-    } else if (opts.clipboard) {
-      documents = readClipboardDocument();
-    } else if (opts.staged) {
-      documents = collectGitDiffDocuments({ cwd, staged: true });
-    } else if (opts.diff) {
-      documents = collectGitDiffDocuments({ cwd, staged: false, diffRef: opts.diff });
-    } else {
-      const collected = collectFileDocuments(positionals, {
-        cwd,
-        respectIgnore: !opts['no-ignore'],
-        extraIgnore: configData.ignore ?? []
+    let report;
+    if (useStdin) {
+      const documents = await readStdinDocument(io.stdin ?? process.stdin, {
+        maxBytes: configData.maxStdinBytes ?? DEFAULT_MAX_STDIN_BYTES
       });
-      documents = collected.documents;
+      report = scanDocuments(documents, {
+        config: configData,
+        extraPacks: opts.pack ?? [],
+        includeDeprecated: opts['include-deprecated'],
+        blockOn,
+        rootDir: cwd
+      });
+    } else if (opts.clipboard) {
+      const documents = readClipboardDocument();
+      report = scanDocuments(documents, {
+        config: configData,
+        extraPacks: opts.pack ?? [],
+        includeDeprecated: opts['include-deprecated'],
+        blockOn,
+        rootDir: cwd
+      });
+    } else if (opts.staged) {
+      const documents = collectGitDiffDocuments({ cwd, staged: true });
+      report = scanDocuments(documents, {
+        config: configData,
+        extraPacks: opts.pack ?? [],
+        includeDeprecated: opts['include-deprecated'],
+        blockOn,
+        rootDir: cwd
+      });
+    } else if (opts.diff) {
+      const documents = collectGitDiffDocuments({ cwd, staged: false, diffRef: opts.diff });
+      report = scanDocuments(documents, {
+        config: configData,
+        extraPacks: opts.pack ?? [],
+        includeDeprecated: opts['include-deprecated'],
+        blockOn,
+        rootDir: cwd
+      });
+    } else {
+      const session = createScanSession({
+        config: configData,
+        extraPacks: opts.pack ?? [],
+        includeDeprecated: opts['include-deprecated'],
+        blockOn,
+        rootDir: cwd
+      });
+      const walkStats = walkFilesAndScan(
+        positionals,
+        {
+          cwd,
+          respectIgnore: !opts['no-ignore'],
+          extraIgnore: configData.ignore ?? [],
+          maxReadBytes: configData.maxReadBytes,
+          maxTotalBytes: configData.maxTotalBytes,
+          maxFiles: configData.maxFiles
+        },
+        (doc) => session.scanDocument(doc)
+      );
+      report = session.finalize({
+        skippedFiles: walkStats.skippedFiles,
+        incomplete: walkStats.incomplete
+      });
     }
-
-    const report = scanDocuments(documents, {
-      config: configData,
-      extraPacks: opts.pack ?? [],
-      includeDeprecated: opts['include-deprecated'],
-      blockOn
-    });
 
     if (opts['review-preview']) {
       const payload = buildReviewPayload(report.findings);
@@ -236,7 +312,9 @@ export async function runCli(argv, io = {}) {
         targets.push(path.join(cwd, '.geminiignore'));
       }
 
-      const previews = targets.map((t) => buildIgnoreUpdatePreview(t, report.ignoreSuggestions));
+      const previews = targets.map((t) =>
+        buildIgnoreUpdatePreview(cwd, t, report.ignoreSuggestions)
+      );
       for (const p of previews) {
         out.write(`\n--- Planned update for ${path.basename(p.targetFilePath)} ---\n`);
         out.write(`New entries to add: ${p.toAdd.length} | Already present: ${p.alreadyPresent.length}\n`);
@@ -283,11 +361,12 @@ export async function runCli(argv, io = {}) {
 
     return report.summary.exitCode;
   } catch (e) {
+    const safeMsg = formatSafeError(e);
     if (failOpen) {
-      err.write(`[context-preflight fail-open] ${e.message}\n`);
+      err.write(`[context-preflight fail-open] ${safeMsg}\n`);
       return 0;
     }
-    err.write(`Error: ${e.message}\n`);
+    err.write(`Error: ${safeMsg}\n`);
     return 3;
   }
 }

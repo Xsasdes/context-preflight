@@ -61,7 +61,10 @@ export default {
     }
 
     if (doc.entries.length >= MIN_REPETITIVE_LINES) {
-      const nonEmpty = doc.entries.filter((e) => e.text.trim().length > 12);
+      // Skip overly long lines to avoid running expensive global normalization regexes on huge lines
+      const nonEmpty = doc.entries.filter(
+        (e) => e.text.length <= maxLineLength && e.text.trim().length > 12
+      );
       if (nonEmpty.length >= MIN_REPETITIVE_LINES) {
         const freq = new Map();
         for (const e of nonEmpty) {

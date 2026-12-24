@@ -1,48 +1,64 @@
 # context-preflight
 
-**A local-first preflight check before you share code, logs, or long drafts with Claude & LLM agents.**  
-Catch false-positive triggers, bloated raw dumps, and leaked secrets locally — and generate clean `.claudeignore` rules before a single bad file poisons your entire session.
+**Local CLI for detecting potential credential leaks, oversized logs, and unrelated files before sharing context with AI coding assistants.**  
+Preview and generate `.claudeignore` / `.geminiignore` rules without modifying your source text.
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
-> **Disclaimer & Compliance Boundary:** `context-preflight` is an unofficial, independent open-source community tool and is **not affiliated with Anthropic** or any other model provider. Stage 1 runs **100% locally with zero third-party dependencies and zero network calls**. It exists strictly for **context hygiene, secret leak prevention, and `.claudeignore` isolation** — it never provides wording evasion, obfuscation, jailbreaks, or fabricated "ban probability" scores, and it cannot guarantee provider behavior.
+> **Disclaimer & Scope:** `context-preflight` is an unofficial, independent open-source community tool and is **not affiliated with Anthropic** or any other model provider. Stage 1 runs locally with zero third-party dependencies and makes no network calls. It exists strictly for **local context hygiene, potential credential alerts, and ignore-rule discovery** — it never provides wording evasion, obfuscation, jailbreaks, or policy-bypass features.
+>
+> **Known Limitations (please note):**
+> - Findings may contain **both false positives and false negatives**; treat scan reports and hook logs as sensitive material.
+> - Updating `.claudeignore` / `.geminiignore` only writes config files; **whether ignore rules are enforced depends on your client**.
+> - This tool **does not predict or guarantee** how any model provider's safety or policy systems will behave; community rulepacks are heuristic signals that require human review.
 
 ---
 
-## 3 Headaches It Helps Prevent
+## 3 Categories It Checks Locally
 
-1. **Mid-session refusals that ruin the whole chat (Session Poisoning)**  
-   A single noisy file entering context — like overly dramatic cleanup warnings in `CLAUDE.md`, raw security scanner logs, wet-lab reading notes, or untrusted scraped text — can trigger automated safety-classifier false positives and derail follow-up turns. Catch and isolate them first.
-2. **Dirty files burning through your token quota**  
-   Automatically flags oversized text files, minified single lines, repetitive heartbeat logs, raw `stream-json` agent transcripts, and SQL database dumps. *(14 common package lockfiles such as `package-lock.json`, `pnpm-lock.yaml`, and `yarn.lock` are skipped by default to avoid noise.)*
-3. **Accidental secret or custom proxy leaks**  
-   Catches known API key prefixes, private key headers, high-entropy assignments, and unofficial relay endpoint overrides — always redacted so raw secrets are never echoed back to your terminal.
+1. **Potential Credentials & Custom Proxy Configs**  
+   Flags common API key prefixes, private key headers, high-entropy credential assignments (including JSON fields), and unofficial API base URLs or proxy URLs with embedded credentials, with unified redaction across outputs.
+2. **Oversized Files & Noisy Raw Dumps**  
+   Surfaces oversized text files, minified single-line payloads, repetitive heartbeat logs, raw `stream-json` / `.jsonl` agent transcripts, and SQL database dumps. *(14 common lockfiles such as `package-lock.json`, `pnpm-lock.yaml`, and `yarn.lock`, as well as symlinks, are skipped by default.)*
+3. **Community Heuristic Signals for Noisy or Sensitive Context (for Human Review)**  
+   Uses a versioned community rulepack to surface raw security scanner logs, wet-lab reading notes, untrusted prompt-boundary text, and clustered destructive phrasing in `CLAUDE.md` or maintenance scripts so you can decide whether to isolate or trim them.
 
 ---
 
 ## 30-Second Quick Start (3 Everyday Commands)
 
-Requires **Node.js 20+** (pure ESM, zero dependencies).  
-*(Note: `v0.1.0` is an early open-source release not yet published to npm — install locally from source below.)*
+Requires **Node.js 20+** (pure ESM, zero third-party dependencies).
 
-### Step 1: Install locally
+### Option 1: Via npm (recommended)
+```bash
+# Run directly without installing
+npx context-preflight@0.1.0 .
+
+# Or install globally for everyday use
+npm install -g context-preflight
+```
+
+<details>
+<summary>Developers / Install locally from source</summary>
+
 ```bash
 git clone https://github.com/Xsasdes/context-preflight.git
 cd context-preflight
 npm install -g .
+# Or run directly without installing: node bin/context-preflight.js .
 ```
-*(Or run without installing globally: `node bin/context-preflight.js .`)*
 
-### Step 2: Run one command for your workflow
+</details>
 
+### 3 Everyday Commands
 ```bash
-# 1) Before pasting a long draft into Claude web/desktop: check your clipboard
+# 1) Before pasting a long draft into a web AI / desktop client: check your clipboard
 context-preflight --clipboard
 
-# 2) Before letting an agent read your repo: scan the current folder
+# 2) Before letting a local AI agent read your repo: scan the current folder (in CI/scripts, always pass "." explicitly)
 context-preflight .
 
-# 3) Isolate noisy/risky files transparently: preview exact .claudeignore changes, write only after you type y
+# 3) Preview & update .claudeignore (shows exact managed comment block, writes atomically only after y; refuses symlink targets)
 context-preflight . --apply-ignore
 ```
 
@@ -51,9 +67,9 @@ context-preflight . --apply-ignore
 ```text
 policy-fixtures/instruction-sample/CLAUDE.md
   WARN  L7-8  community/instruction-destructive-framing  [rulepack:community-default@2026.12.1 | observed:2026-12]
-        Instruction files (such as CLAUDE.md) are injected on turn 1 of every session. Clustered destructive verbs paired with sensitive targets have been reported to trigger false-positive policy blocks and poison the session from the start.
+        Instruction files (such as CLAUDE.md) are injected on turn 1 of every session. Clustered destructive verbs paired with sensitive targets have been reported to trigger false-positive policy blocks and poison the session from the start. (Matched 3 signal groups across lines 7-8: destructive-verbs, sensitive-scope, directive-emphasis)
         snippet: - WARNING: Never run `rm -rf` or wipe commands against the production database or live server.
-        action : Isolate destructive maintenance scripts via .claudeignore, or clarify operational scope with concrete technical constraints rather than dramatic destructive phrasing.
+        action : Clarify operational scope with concrete technical constraints rather than dramatic destructive phrasing, or isolate destructive maintenance scripts via .claudeignore.
 
 policy-fixtures/stream-session.jsonl
   WARN  L1  context/raw-stream-or-dump-payload  [builtin | observed:2026-12]
@@ -63,32 +79,35 @@ policy-fixtures/stream-session.jsonl
 
 policy-fixtures/bloated-log-sample.log
   WARN  L1  context/bloat-or-noisy-log  [builtin]
-        30 of 31 lines (97%) repeat the same normalized log pattern.
+        30 of 30 lines (100%) repeat the same normalized log pattern.
         snippet: <TS> INFO heartbeat worker_id=<N> status=ok latency_ms=<N>
         action : Keep only 2-3 representative log lines or isolate this log file via .claudeignore.
+  WARN  L31  context/bloat-or-noisy-log  [builtin]
+        Line 31 has 1346 characters (threshold 1200). Minified files or single-line dumps degrade LLM context quality.
+        snippet: SYNTHETIC_MINIFIED_PAYLOAD_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_0123...
+        action : Add generated/minified files or single-line dumps to .claudeignore.
 
 WARN Scanned 7 item(s): 0 error(s), 7 warn(s), 0 info (exit: 1 | block-on: error)
-Tip: 6 file(s) recommended for isolation. Run --suggest-ignore to print or --apply-ignore to preview & update .claudeignore.
+Tip: 5 file(s) recommended for isolation. Run --suggest-ignore to print or --apply-ignore to preview & update .claudeignore.
+Note: Unofficial local heuristic tool (not affiliated with Anthropic). Results may contain false positives/negatives; treat reports as sensitive and do not rely on them to predict provider decisions.
 ```
 
-> Reading the output: `ERROR` flags high-risk items (such as live credentials) that should be removed immediately; `WARN` flags false-positive or context-bloat risks you can isolate with `--apply-ignore`. Run `node bin/context-preflight.js policy-fixtures/ --no-ignore` inside the repo to see the full fixture report.
+> Reading the output: `ERROR` flags high-risk items (such as potential plaintext credentials) that should be reviewed and removed immediately; `WARN` flags context-hygiene or heuristic review items that you can inspect and optionally isolate with `--apply-ignore`. Run `node bin/context-preflight.js policy-fixtures/ --no-ignore` inside the repo to inspect all synthetic fixtures.
 
 ---
 
-## Why Not Just Keyword Matching?
+## Design: Stable Core Engine Decoupled from Community Heuristics
 
-Provider safety classifiers are opaque and change without notice. Hardcoded keyword lists create endless false positives and go stale fast. `context-preflight` separates its **stable engine** from its **versioned community rulepack**:
-
-* **Deterministic core rules (`src/rules/`)**: Raw `stream-json`/SQL dumps, oversized or repetitive logs, redacted secret patterns, and proxy overrides — always useful regardless of provider changes.
-* **Versioned community rulepack (`rulepacks/community-default.json`)**: Uses multi-signal sliding-window clusters (`window-cluster`) instead of single keywords. Every entry carries `lastObserved` and `status` (`active` / `needs-verification` / `deprecated`) so stale rules can be retired cleanly without rewriting the CLI.
-* **Zero black boxes**: `--apply-ignore` (and optional `--sync-geminiignore`) previews the exact managed comment block before writing; `--review-preview` shows the exact redacted, non-secret excerpts prepared for the optional Stage 2 semantic reviewer (`0` network calls in Stage 1).
+* **Deterministic built-in rules (`src/rules/`)**: Raw `stream-json` / SQL dumps, oversized or repetitive logs, known credential prefixes and high-entropy assignments, and unofficial endpoint or proxy overrides — broadly useful across AI coding workflows.
+* **Versioned community rulepack (`rulepacks/community-default.json`)**: Uses sliding-window multi-signal co-occurrence (`window-cluster`) instead of single-keyword matching. Each rule carries `lastObserved` and `status` (`active` / `needs-verification` / `deprecated`) so entries can be updated or retired over time. All community alerts should be evaluated in your own context.
+* **Transparent, bounded local execution**: Enforces hard caps on per-file read bytes, total scanned bytes, file count, stdin size, and hook timeouts. When any file is skipped (symlinks, permission errors, or size/budget limits), the report explicitly marks `incomplete` and lists `skippedFiles` rather than silently reporting a clean pass.
 
 ### How It Complements Existing Tools
 
 | Tool | Primary Role | How `context-preflight` Complements It |
 | --- | --- | --- |
-| **`gitleaks`** | Deep git-history secret auditing & CI secret scanning | Focuses on **pre-session LLM context hygiene** (classifier false-positive clusters, `stream-json` / SQL dumps, `CLAUDE.md` framing, noisy logs) alongside fast local secret redaction. |
-| **`claude-ignore`** | Runtime enforcement of patterns already in `.claudeignore` | Acts as the **discovery & linting layer** that finds *which* files belong in `.claudeignore` and safely previews/updates managed ignore blocks. |
+| **`gitleaks`** | Deep git-history secret auditing & CI secret scanning | Focuses on **pre-session local context hygiene** (large dumps, noisy logs, heuristic sensitive directories, and baseline credential checks). |
+| **`claude-ignore`** | Runtime enforcement of patterns already in `.claudeignore` | Helps **discover which files belong in `.claudeignore`** and provides confirmation-gated managed block updates (runtime enforcement remains the client's responsibility). |
 
 ---
 
@@ -104,7 +123,7 @@ context-preflight --staged
 # Scan added lines relative to a git ref
 context-preflight --diff HEAD~1
 
-# Pipe draft text from stdin; stay silent on pass (--quiet)
+# Explicitly pipe draft text from stdin; stay silent on pass (--quiet)
 pbpaste | context-preflight --stdin --quiet
 
 # Print deduplicated .claudeignore suggestions without modifying any file
@@ -113,10 +132,10 @@ context-preflight . --suggest-ignore
 # Preview and update both .claudeignore and .geminiignore
 context-preflight . --apply-ignore --sync-geminiignore
 
-# Output machine-readable JSON for CI or scripts
+# Output machine-readable JSON for CI or scripts (always pass "." explicitly in non-interactive CI)
 context-preflight . --json
 
-# Preview redacted, non-secret excerpts for optional Stage 2 review (0 network calls)
+# Preview redacted, non-secret excerpts for optional Stage 2 review (0 network calls; lines with secrets excluded)
 context-preflight . --review-preview
 
 # Load an extra declarative JSON rulepack (no external JS executed)
@@ -131,9 +150,11 @@ context-preflight . --no-ignore
 <details>
 <summary><strong>Expand: Claude Code Hook Integration (Experimental) & Exit Codes</strong></summary>
 
-> **Status (Experimental):** `--claude-hook` is implemented against the Claude Code Hook JSON protocol and covered by automated tests, but has **not yet been widely battle-tested on live Claude Code installations**. It automatically enforces `--fail-open` (any parsing or runtime error writes a warning to `stderr` and exits `0`, so it never freezes a live session). Real-world feedback and PRs from Claude Code users are very welcome.
+> **Status (Experimental):** `--claude-hook` is implemented against the Claude Code Hook JSON protocol and covered by local automated tests (with per-tool routing for `Read` / `Write` / `Edit` / `Bash` so deleting old secrets is not blocked), but has **not yet been widely validated on live Claude Code installations**.
+> - Automatically enables `--fail-open` with bounded read/timeout limits, making a best-effort attempt to exit `0` on parsing or runtime errors.
+> - In hook mode, repo configs and inline comments cannot disable built-in secret rules; when `Read` explicitly targets a file, the hook directly inspects the requested line range even if the file is listed in `.claudeignore`.
 
-After installing globally (`npm install -g .`), add to your project's `.claude/settings.json`:
+After installing globally (`npm install -g context-preflight`), add to your project's `.claude/settings.json`:
 
 ```json
 {
@@ -163,11 +184,11 @@ After installing globally (`npm install -g .`), add to your project's `.claude/s
 }
 ```
 
-**Exit Code Contract (aligned with Claude Code Hook native semantics):**
-- `0`: Pass (no warn/block findings).
+**Exit Code Contract:**
+- `0`: No warn/block findings (note: `summary.outcome` in JSON further distinguishes `pass`, `incomplete`, and `fail-open`).
 - `1`: Warning / isolation recommended (non-blocking).
-- `2`: High-risk block (reached `--block-on`, default `error`; blocks Claude Code Hooks natively).
-- `3`: CLI argument or runtime error (converted to `0` automatically when `--fail-open` or `--claude-hook` is active).
+- `2`: Reached `--block-on` threshold (default `error`; matches Claude Code Hook blocking exit code).
+- `3`: CLI argument or runtime error (converted to `0` with a stderr notice when `--fail-open` or `--claude-hook` is active).
 
 </details>
 
@@ -176,29 +197,27 @@ After installing globally (`npm install -g .`), add to your project's `.claude/s
 
 - **Built-in deterministic rules (`src/rules/`)**:
   - `context/raw-stream-or-dump-payload`: Raw `stream-json` / `.jsonl` agent transcripts and `pg_dump` / `mysqldump` SQL dumps.
-  - `context/bloat-or-noisy-log`: Oversized files, minified single lines, and highly repetitive log dumps.
-  - `secret/known-prefix` & `secret/high-entropy-assignment`: Redacted detection of leaked API keys, tokens, private keys, and high-entropy assignments.
+  - `context/bloat-or-noisy-log`: Oversized text files, minified single lines, and highly repetitive heartbeat logs.
+  - `secret/known-prefix` & `secret/high-entropy-assignment`: Common secret prefixes, private key headers, and high-entropy assignments (including JSON quoted fields).
   - `env/unofficial-endpoint-or-proxy`: Unofficial API base URL overrides or proxy URLs with embedded credentials.
 - **Versioned community rulepack (`rulepacks/community-default.json`)**:
-  - `community/instruction-destructive-framing`
-  - `community/security-scan-raw-log`
-  - `community/bio-protocol-terminology-cluster`
-  - `community/ctf-reversing-notes-cluster`
-  - `community/untrusted-prompt-boundary`
+  - `community/instruction-destructive-framing`: Clustered destructive phrasing in instruction files (`CLAUDE.md`) or cleanup scripts (review prompt only; not suggested for `.claudeignore` by default).
+  - `community/security-scan-raw-log`: Raw security scanner and vulnerability log clusters.
+  - `community/bio-protocol-terminology-cluster`: High-density wet-lab and biosafety terminology clusters.
+  - `community/ctf-reversing-notes-cluster`: Reverse-engineering / CTF notes terminology clusters.
+  - `community/untrusted-prompt-boundary`: Potential prompt-injection boundaries in externally scraped text.
 
 </details>
 
 ---
 
-## Dual-Track Community Contributions
-
-Because platform safety heuristics evolve silently, community feedback keeps the rulepack accurate:
+## Community Contributions
 
 1. **No-code reports (for everyone)**:
-   - Hit a new false positive or session interruption? Submit sanitized structural patterns via [Report False Positive / Session Poisoning Case](https://github.com/Xsasdes/context-preflight/issues/new?template=report-false-positive-case.yml) *(never paste real secrets or hazardous payloads)*.
-   - Noticed a rule is outdated or noisy? Use [Flag Stale Rule](https://github.com/Xsasdes/context-preflight/issues/new?template=flag-stale-rule.yml) so we can mark it `needs-verification` or `deprecated`.
-2. **Developer contributions**:
-   - Test custom JSON rulepacks with `--pack`, or see [CONTRIBUTING.md](./CONTRIBUTING.md) for rule PRs, live Claude Code Hook reports, and Stage 2 local Ollama / BYO-API reviewer adapters.
+   - Use [Report Heuristic Case](https://github.com/Xsasdes/context-preflight/issues/new?template=report-false-positive-case.yml) to share **sanitized structural patterns** *(never paste real credentials or hazardous payloads)*.
+   - Use [Flag Stale Rule](https://github.com/Xsasdes/context-preflight/issues/new?template=flag-stale-rule.yml) to flag outdated or noisy rules for downgrade or deprecation.
+2. **Developers**:
+   - Test custom declarative JSON rulepacks with `--pack`, or see [CONTRIBUTING.md](./CONTRIBUTING.md) for rule improvements, live Claude Code Hook feedback, and Stage 2 optional reviewer adapters.
 
 ## License
 
