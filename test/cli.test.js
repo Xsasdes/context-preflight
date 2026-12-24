@@ -144,3 +144,48 @@ test('CLI --staged scans only staged added lines in a temp Git repo with accurat
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('CLI skips large package-lock.json by default but scans it with --no-ignore or explicit path', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'context-preflight-lockfile-'));
+  try {
+    fs.writeFileSync(path.join(tmpDir, 'index.js'), 'export const ok = true;\n', 'utf8');
+
+    // Create a synthetic package-lock.json larger than 220 KB
+    const packages = {};
+    for (let i = 0; i < 3000; i += 1) {
+      packages[`node_modules/pkg-${i}`] = {
+        version: '1.0.0',
+        integrity: 'sha512-synthetic'
+      };
+    }
+    const lockContent = JSON.stringify({ name: 'mock', lockfileVersion: 3, packages }, null, 2);
+    assert.ok(Buffer.byteLength(lockContent, 'utf8') > 220 * 1024);
+    fs.writeFileSync(path.join(tmpDir, 'package-lock.json'), lockContent, 'utf8');
+
+    // Default scan of '.' should skip package-lock.json (exit 0, 0 findings)
+    const defaultRes = runBin(['.', '--json'], { cwd: tmpDir });
+    assert.equal(defaultRes.status, 0, `Expected exit 0, got ${defaultRes.status}: ${defaultRes.stderr}`);
+    const defaultReport = JSON.parse(defaultRes.stdout);
+    assert.equal(defaultReport.findings.length, 0);
+
+    // --no-ignore should scan package-lock.json and flag context/bloat-or-noisy-log
+    const noIgnoreRes = runBin(['.', '--no-ignore', '--json'], { cwd: tmpDir });
+    assert.equal(noIgnoreRes.status, 1, `Expected exit 1, got ${noIgnoreRes.status}: ${noIgnoreRes.stderr}`);
+    const noIgnoreReport = JSON.parse(noIgnoreRes.stdout);
+    assert.ok(
+      noIgnoreReport.findings.some((f) => f.ruleId === 'context/bloat-or-noisy-log'),
+      'Expected context/bloat-or-noisy-log finding with --no-ignore'
+    );
+
+    // Explicit target path should also scan package-lock.json
+    const explicitRes = runBin(['package-lock.json', '--json'], { cwd: tmpDir });
+    assert.equal(explicitRes.status, 1, `Expected exit 1, got ${explicitRes.status}: ${explicitRes.stderr}`);
+    const explicitReport = JSON.parse(explicitRes.stdout);
+    assert.ok(
+      explicitReport.findings.some((f) => f.ruleId === 'context/bloat-or-noisy-log'),
+      'Expected context/bloat-or-noisy-log finding for explicit package-lock.json'
+    );
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

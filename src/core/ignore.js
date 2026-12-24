@@ -13,6 +13,23 @@ export const DEFAULT_SKIP_DIRS = new Set([
   '__pycache__'
 ]);
 
+export const DEFAULT_SKIP_FILES = new Set([
+  'package-lock.json',
+  'npm-shrinkwrap.json',
+  'yarn.lock',
+  'pnpm-lock.yaml',
+  'bun.lock',
+  'bun.lockb',
+  'Cargo.lock',
+  'poetry.lock',
+  'uv.lock',
+  'Pipfile.lock',
+  'Gemfile.lock',
+  'composer.lock',
+  'go.sum',
+  'flake.lock'
+]);
+
 const MANAGED_START = '# >>> context-preflight managed block >>>';
 const MANAGED_END = '# <<< context-preflight managed block <<<';
 
@@ -103,7 +120,8 @@ export function loadIgnoreMatcher(rootDir, { respectIgnore = true, extraPatterns
         return true;
       }
 
-      let ignored = false;
+      let ignored =
+        respectIgnore && !isDir && DEFAULT_SKIP_FILES.has(path.posix.basename(normalized));
       for (const rule of rules) {
         if (rule.dirOnly) {
           const matched =
